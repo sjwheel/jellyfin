@@ -224,7 +224,12 @@ public class DynamicHlsHelper
 
         var basicPlaylist = AppendPlaylist(builder, state, playlistUrl, totalBitrate, subtitleGroup);
 
-        if (state.VideoStream is not null && state.VideoRequest is not null)
+        // SDR entrances exist for clients that cannot show the HDR copy. When the client has declared support for
+        // the copied range (e.g. hevc-rangetype contains HDR10), they only give hls.js/ExoPlayer a same-bandwidth
+        // level to drop to after a slow fragment, which turns a remux into a tone-mapped SDR transcode (tasks#329).
+        var clientSupportsCopiedHdr = ClientSupportsCopiedHdrRange(state);
+
+        if (state.VideoStream is not null && state.VideoRequest is not null && !clientSupportsCopiedHdr)
         {
             var encodingOptions = _serverConfigurationManager.GetEncodingOptions();
 
@@ -382,6 +387,44 @@ public class DynamicHlsHelper
         builder.Append(playlistBuilder);
 
         return playlistBuilder;
+    }
+
+    /// <summary>
+    /// Whether the video is HDR, copied, and the client lists the copied range type for the output codec.
+    /// </summary>
+    /// <param name="state">StreamState of the current stream.</param>
+    /// <returns><c>true</c> if the SDR entrances are unnecessary for this client.</returns>
+    private static bool ClientSupportsCopiedHdrRange(StreamState state)
+    {
+        if (state.VideoStream is null
+            || state.VideoStream.VideoRange != VideoRange.HDR
+            || !EncodingHelper.IsCopyCodec(state.OutputVideoCodec))
+        {
+            return false;
+        }
+
+        var requested = state.GetRequestedRangeTypes(state.ActualOutputVideoCodec);
+        if (requested.Length == 0)
+        {
+            return false;
+        }
+
+        var sourceType = state.VideoStream.VideoRangeType;
+        bool Has(string name) => requested.Contains(name, StringComparer.OrdinalIgnoreCase);
+
+        if (Has(sourceType.ToString()))
+        {
+            return true;
+        }
+
+        // DV is stripped on copy when the client does not list it, leaving the base layer.
+        return sourceType switch
+        {
+            VideoRangeType.HDR10 or VideoRangeType.DOVIWithHDR10 or VideoRangeType.DOVIWithEL => Has("HDR10"),
+            VideoRangeType.HDR10Plus or VideoRangeType.DOVIWithHDR10Plus or VideoRangeType.DOVIWithELHDR10Plus => Has("HDR10Plus") || Has("HDR10"),
+            VideoRangeType.HLG or VideoRangeType.DOVIWithHLG => Has("HLG"),
+            _ => false
+        };
     }
 
     /// <summary>
