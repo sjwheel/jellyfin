@@ -10,6 +10,13 @@ COPY . .
 RUN dotnet publish Jellyfin.Server --configuration Release -r linux-x64 --self-contained true --output /out
 
 FROM jellyfin/jellyfin:10.11.8
+# The upstream base image freezes its Debian packages at release time; pull
+# trixie security fixes on every build (HarborDeployedImageCriticalCVE,
+# sjwheel/alerts#34). Done before installing our ffmpeg deb so the repo's
+# jellyfin-ffmpeg7 can never replace the patched one.
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get -y upgrade \
+ && rm -rf /var/lib/apt/lists/*
 COPY --from=ffmpeg-deb /jellyfin-ffmpeg7_*.deb /tmp/
 RUN dpkg -i /tmp/jellyfin-ffmpeg7_*.deb \
  && rm -f /tmp/jellyfin-ffmpeg7_*.deb \
