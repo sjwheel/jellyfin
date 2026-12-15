@@ -83,6 +83,12 @@ namespace MediaBrowser.Controller.MediaEncoding
         public double AvOffsetMs { get; set; }
 
         /// <summary>
+        /// Gets or sets the external audio path/URL (e.g. from <see cref="DdpAtmosSidecar"/>), kept off
+        /// <see cref="MediaStream.Path"/> so <see cref="EncodingHelper.FindIndex"/> never shifts internal subtitle indexes.
+        /// </summary>
+        public string ExternalAudioPath { get; set; }
+
+        /// <summary>
         /// Gets or sets the explicit 0-based stream index inside an external audio input (e.g. a multi-track DD+ Atmos .mka).
         /// </summary>
         public int? ExternalAudioStreamIndex { get; set; }

@@ -167,11 +167,12 @@ public static class StreamingHelpers
             {
                 var hasEdlMute = EdlMute.AppliesToClient(clientName, deviceName)
                     && EdlMute.GetMuteWindows(mediaSource.Path).Count > 0;
-                var externalAudio = DdpAtmosSidecar.CloneForStreaming(bestAudio, ddpAtmosMatch, hasEdlMute);
+                var ddpAudio = DdpAtmosSidecar.CloneForStreaming(bestAudio, ddpAtmosMatch);
                 mediaSource.MediaStreams = mediaSource.MediaStreams
-                    .Select(s => s.Type == MediaBrowser.Model.Entities.MediaStreamType.Audio && s.Index == bestAudio.Index ? externalAudio : s)
+                    .Select(s => s.Type == MediaBrowser.Model.Entities.MediaStreamType.Audio && s.Index == bestAudio.Index ? ddpAudio : s)
                     .ToList();
-                bestAudio = externalAudio;
+                bestAudio = ddpAudio;
+                state.ExternalAudioPath = DdpAtmosSidecar.BuildProxyUrl(ddpAtmosMatch.MkaKey, hasEdlMute);
                 state.ExternalAudioStreamIndex = ddpAtmosMatch.MkaTrackIndex;
                 state.ExternalAudioHandlesEdlMute = hasEdlMute;
             }

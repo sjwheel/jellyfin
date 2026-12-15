@@ -1386,7 +1386,10 @@ namespace MediaBrowser.Controller.MediaEncoding
                 arg.Append(" -i file:\"").Append(subtitlePath.Replace("\"", "\\\"", StringComparison.Ordinal)).Append('\"');
             }
 
-            if (state.AudioStream is not null && state.AudioStream.IsExternal)
+            var externalAudioPath = !string.IsNullOrEmpty(state.ExternalAudioPath)
+                ? state.ExternalAudioPath
+                : (state.AudioStream is not null && state.AudioStream.IsExternal ? state.AudioStream.Path : null);
+            if (!string.IsNullOrEmpty(externalAudioPath))
             {
                 // Also seek the external audio stream.
                 var seekAudioParam = GetFastSeekCommandLineParameter(state, options, segmentContainer);
@@ -1400,7 +1403,7 @@ namespace MediaBrowser.Controller.MediaEncoding
                     arg.Append(" -itsoffset ").Append((state.AvOffsetMs / 1000.0).ToString("0.###", CultureInfo.InvariantCulture));
                 }
 
-                arg.Append(" -i \"").Append(state.AudioStream.Path.Replace("\"", "\\\"", StringComparison.Ordinal)).Append('"');
+                arg.Append(" -i \"").Append(externalAudioPath.Replace("\"", "\\\"", StringComparison.Ordinal)).Append('"');
             }
 
             // Disable auto inserted SW scaler for HW decoders in case of changed resolution.
@@ -3194,7 +3197,7 @@ namespace MediaBrowser.Controller.MediaEncoding
 
             if (state.AudioStream is not null)
             {
-                if (state.AudioStream.IsExternal)
+                if (!string.IsNullOrEmpty(state.ExternalAudioPath) || state.AudioStream.IsExternal)
                 {
                     int audioStreamIndex = state.ExternalAudioStreamIndex ?? FindIndex(state.MediaSource.MediaStreams, state.AudioStream);
                     bool hasExternalGraphicsSubs = state.SubtitleStream is not null

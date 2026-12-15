@@ -191,17 +191,27 @@ public static class DdpAtmosSidecar
         => CloneBase(original, match, isExternal: false, externalPath: null);
 
     /// <summary>
-    /// Clones an offered audio <see cref="MediaStream"/> for FFmpeg HLS execution with the external proxy URL.
+    /// Builds the local proxy URL for an <c>.mka</c> key using <c>JELLYFIN_DDP_ATMOS_URL</c>.
+    /// </summary>
+    /// <param name="mkaKey">The RGW object key.</param>
+    /// <param name="withEdl">Whether to enable 32 ms silent DD+ Atmos EDL muting in the proxy.</param>
+    /// <returns>The encoded proxy URL.</returns>
+    public static string BuildProxyUrl(string mkaKey, bool withEdl)
+    {
+        var baseUrl = NormalizeBaseUrl(Environment.GetEnvironmentVariable("JELLYFIN_DDP_ATMOS_URL"))!;
+        return BuildUrl(baseUrl, mkaKey, withEdl);
+    }
+
+    /// <summary>
+    /// Clones an offered audio <see cref="MediaStream"/> for FFmpeg HLS execution while keeping
+    /// <see cref="MediaStream.Path"/> null (matching internal streams so <see cref="EncodingHelper.FindIndex"/>
+    /// never shifts subsequent internal subtitle stream indexes).
     /// </summary>
     /// <param name="original">The original internal audio stream.</param>
     /// <param name="match">The matched DD+ Atmos sidecar track.</param>
-    /// <param name="withEdl">Whether to enable 32 ms silent DD+ Atmos EDL muting in the proxy.</param>
-    /// <returns>A cloned external <see cref="MediaStream"/> pointing at <c>ddp-atmos-proxy</c>.</returns>
-    public static MediaStream CloneForStreaming(MediaStream original, TrackMatch match, bool withEdl)
-    {
-        var baseUrl = NormalizeBaseUrl(Environment.GetEnvironmentVariable("JELLYFIN_DDP_ATMOS_URL"))!;
-        return CloneBase(original, match, isExternal: true, externalPath: BuildUrl(baseUrl, match.MkaKey, withEdl));
-    }
+    /// <returns>A cloned <see cref="MediaStream"/> describing the DD+ Atmos stream for codec copy negotiation.</returns>
+    public static MediaStream CloneForStreaming(MediaStream original, TrackMatch match)
+        => CloneBase(original, match, isExternal: false, externalPath: null);
 
     private static MediaStream CloneBase(MediaStream original, TrackMatch match, bool isExternal, string? externalPath)
         => new()

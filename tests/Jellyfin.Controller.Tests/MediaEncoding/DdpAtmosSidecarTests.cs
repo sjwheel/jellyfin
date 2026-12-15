@@ -101,4 +101,18 @@ public class DdpAtmosSidecarTests
         Assert.Equal("truehd", orig.Codec);
         Assert.Equal(8, orig.Channels);
     }
+
+    [Fact]
+    public void CloneForStreaming_DoesNotShiftInternalSubtitleFindIndex()
+    {
+        var video = new MediaStream { Type = MediaStreamType.Video, Index = 0 };
+        var audio = new MediaStream { Type = MediaStreamType.Audio, Index = 1, Codec = "truehd" };
+        var sub = new MediaStream { Type = MediaStreamType.Subtitle, Index = 2, Codec = "pgssub" };
+        var match = new DdpAtmosSidecar.TrackMatch("dad/gits.mka", 1, 1024, "eng", 0);
+
+        var clonedAudio = DdpAtmosSidecar.CloneForStreaming(audio, match);
+        var streams = new[] { video, clonedAudio, sub };
+
+        Assert.Equal(2, EncodingHelper.FindIndex(streams, sub));
+    }
 }
