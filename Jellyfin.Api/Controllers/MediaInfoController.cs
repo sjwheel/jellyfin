@@ -196,22 +196,30 @@ public class MediaInfoController : BaseJellyfinApiController
                 && SingleAudioTrack.AppliesToClient(User.GetClient(), User.GetDevice());
             foreach (var mediaSource in info.MediaSources)
             {
-                // EDL muting needs the server to transcode the audio (the video is still copied).
+                // EDL muting needs the server to transcode the audio (the video is still copied),
+                // unless the chosen track is a pre-transcoded DD+ Atmos sidecar whose proxy handles muting.
                 var edlMute = edlMuteClient && EdlMute.GetMuteWindows(mediaSource.Path).Count > 0;
 
-                // Lip-sync pre-correction also needs a server-side audio transcode (timestamps shifted, video copied).
-                edlMute |= item.MediaType == MediaType.Video
+                // Lip-sync pre-correction also needs a server-side audio transcode unless handled via -itsoffset on an external sidecar.
+                var avOffset = item.MediaType == MediaType.Video
                     && AvOffset.GetDelayMs(User.GetClient(), User.GetDevice(), mediaSource.VideoStream) != 0;
 
                 // Single audio track mode: list only the offered tracks (per language: best + distinct lossless mixes) and
                 // always serve the chosen one as E-AC-3 from the server.
                 var sourceAudioStreamIndex = audioStreamIndex;
                 var singleAudio = false;
+                var chosenHasDdpAtmosSidecar = false;
                 if (singleAudioClient && SingleAudioTrack.ApplyOptionsTo(mediaSource, user?.AudioLanguagePreference, audioStreamIndex) is { } bestAudio)
                 {
                     sourceAudioStreamIndex = bestAudio.Index;
                     singleAudio = true;
+                    (mediaSource.MediaStreams, chosenHasDdpAtmosSidecar) = SingleAudioTrack.SubstituteDdpAtmosForDto(
+                        mediaSource.MediaStreams,
+                        mediaSource.Path,
+                        bestAudio.Index);
                 }
+
+                var disableAudioCopy = (edlMute || avOffset) && !chosenHasDdpAtmosSidecar;
 
                 _mediaInfoHelper.SetDeviceSpecificData(
                     item,
@@ -226,11 +234,11 @@ public class MediaInfoController : BaseJellyfinApiController
                     maxAudioChannels,
                     info.PlaySessionId!,
                     userId ?? Guid.Empty,
-                    enableDirectPlay.Value && !edlMute && !singleAudio,
-                    enableDirectStream.Value && !edlMute && !singleAudio,
+                    enableDirectPlay.Value && !edlMute && !avOffset && !singleAudio,
+                    enableDirectStream.Value && !edlMute && !avOffset && !singleAudio,
                     enableTranscoding.Value,
                     allowVideoStreamCopy.Value,
-                    allowAudioStreamCopy.Value && !edlMute,
+                    allowAudioStreamCopy.Value && !disableAudioCopy,
                     playbackInfoDto?.AlwaysBurnInSubtitleWhenTranscoding ?? false,
                     Request.HttpContext.GetNormalizedRemoteIP());
             }

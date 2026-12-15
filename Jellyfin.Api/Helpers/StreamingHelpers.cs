@@ -154,13 +154,28 @@ public static class StreamingHelpers
 
         // Single audio track mode: play the requested track if it is offered (else the user's default) as E-AC-3 (or copy E-AC-3/AC-3).
         var singleAudio = false;
+        var clientName = httpContext.User.GetClient();
+        var deviceName = httpContext.User.GetDevice();
         if (!streamingRequest.Static
             && state.IsInputVideo
             && mediaSource is not null
-            && SingleAudioTrack.AppliesToClient(httpContext.User.GetClient(), httpContext.User.GetDevice())
+            && SingleAudioTrack.AppliesToClient(clientName, deviceName)
             && SingleAudioTrack.Resolve(mediaSource.MediaStreams, mediaSource.Path, state.User?.AudioLanguagePreference, streamingRequest.AudioStreamIndex).Chosen is { } bestAudio)
         {
             singleAudio = true;
+            if (DdpAtmosSidecar.TryGetTrack(mediaSource.Path, bestAudio.Index) is { } ddpAtmosMatch)
+            {
+                var hasEdlMute = EdlMute.AppliesToClient(clientName, deviceName)
+                    && EdlMute.GetMuteWindows(mediaSource.Path).Count > 0;
+                var externalAudio = DdpAtmosSidecar.CloneForStreaming(bestAudio, ddpAtmosMatch, hasEdlMute);
+                mediaSource.MediaStreams = mediaSource.MediaStreams
+                    .Select(s => s.Type == MediaBrowser.Model.Entities.MediaStreamType.Audio && s.Index == bestAudio.Index ? externalAudio : s)
+                    .ToList();
+                bestAudio = externalAudio;
+                state.ExternalAudioStreamIndex = ddpAtmosMatch.MkaTrackIndex;
+                state.ExternalAudioHandlesEdlMute = hasEdlMute;
+            }
+
             streamingRequest.AudioStreamIndex = bestAudio.Index;
             streamingRequest.AudioCodec = SingleAudioTrack.OutputCodecs[0];
             streamingRequest.AudioChannels = null;
@@ -205,7 +220,8 @@ public static class StreamingHelpers
         }
 
         if (!streamingRequest.Static
-            && EdlMute.AppliesToClient(httpContext.User.GetClient(), httpContext.User.GetDevice()))
+            && !state.ExternalAudioHandlesEdlMute
+            && EdlMute.AppliesToClient(clientName, deviceName))
         {
             var muteWindows = EdlMute.GetMuteWindows(state.MediaPath);
             if (muteWindows.Count > 0)
@@ -216,13 +232,18 @@ public static class StreamingHelpers
         }
 
         // Lip-sync pre-correction: shift the audio by the configured delay for this video format (video still copied).
+        // When using an external DD+ Atmos sidecar, EncodingHelper applies -itsoffset on the external audio input so
+        // stream copy (and Atmos JOC metadata) is preserved.
         if (!streamingRequest.Static && state.IsInputVideo)
         {
-            var avOffsetMs = AvOffset.GetDelayMs(httpContext.User.GetClient(), httpContext.User.GetDevice(), state.VideoStream);
+            var avOffsetMs = AvOffset.GetDelayMs(clientName, deviceName, state.VideoStream);
             if (avOffsetMs != 0)
             {
                 state.AvOffsetMs = avOffsetMs;
-                streamingRequest.AllowAudioStreamCopy = false;
+                if (!state.ExternalAudioStreamIndex.HasValue)
+                {
+                    streamingRequest.AllowAudioStreamCopy = false;
+                }
             }
         }
 

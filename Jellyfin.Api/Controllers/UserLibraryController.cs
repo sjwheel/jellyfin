@@ -107,7 +107,10 @@ public class UserLibraryController : BaseJellyfinApiController
             {
                 foreach (var mediaSource in mediaSources)
                 {
-                    SingleAudioTrack.ApplyOptionsTo(mediaSource, preferredLanguage, null);
+                    if (SingleAudioTrack.ApplyOptionsTo(mediaSource, preferredLanguage, null) is not null)
+                    {
+                        (mediaSource.MediaStreams, _) = SingleAudioTrack.SubstituteDdpAtmosForDto(mediaSource.MediaStreams, mediaSource.Path);
+                    }
                 }
             }
 
@@ -117,7 +120,8 @@ public class UserLibraryController : BaseJellyfinApiController
                 var offered = SingleAudioTrack.Resolve(streams, path, preferredLanguage, null).Options.Select(s => s.Index).ToHashSet();
                 if (offered.Count > 0)
                 {
-                    dto.MediaStreams = streams.Where(s => s.Type != MediaStreamType.Audio || offered.Contains(s.Index)).ToArray();
+                    var filtered = streams.Where(s => s.Type != MediaStreamType.Audio || offered.Contains(s.Index));
+                    dto.MediaStreams = SingleAudioTrack.SubstituteDdpAtmosForDto(filtered, path).Streams.ToArray();
                 }
             }
         }

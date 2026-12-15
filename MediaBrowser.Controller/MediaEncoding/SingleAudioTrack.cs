@@ -288,6 +288,41 @@ public static class SingleAudioTrack
         return chosen;
     }
 
+    /// <summary>
+    /// Replaces any offered audio stream in <paramref name="streams"/> that has a pre-transcoded DD+ Atmos sidecar
+    /// with a cloned DTO stream describing the DD+ Atmos track. Returns whether <paramref name="chosenIndex"/> was replaced.
+    /// </summary>
+    /// <param name="streams">The filtered streams list.</param>
+    /// <param name="mediaPath">The source media file path.</param>
+    /// <param name="chosenIndex">Optional chosen audio stream index to check.</param>
+    /// <returns>The updated stream list and whether <paramref name="chosenIndex"/> matched a DD+ Atmos sidecar.</returns>
+    public static (List<MediaStream> Streams, bool ChosenMatched) SubstituteDdpAtmosForDto(
+        IEnumerable<MediaStream> streams,
+        string? mediaPath,
+        int? chosenIndex = null)
+    {
+        var updated = new List<MediaStream>();
+        var chosenMatched = false;
+        foreach (var stream in streams)
+        {
+            if (stream.Type == MediaStreamType.Audio
+                && DdpAtmosSidecar.TryGetTrack(mediaPath, stream.Index) is { } match)
+            {
+                updated.Add(DdpAtmosSidecar.CloneForDto(stream, match));
+                if (chosenIndex.HasValue && stream.Index == chosenIndex.Value)
+                {
+                    chosenMatched = true;
+                }
+            }
+            else
+            {
+                updated.Add(stream);
+            }
+        }
+
+        return (updated, chosenMatched);
+    }
+
     private static IOrderedEnumerable<MediaStream> Rank(IEnumerable<MediaStream> streams)
         => streams
             .OrderByDescending(IsLossless)

@@ -82,6 +82,16 @@ namespace MediaBrowser.Controller.MediaEncoding
         /// </summary>
         public double AvOffsetMs { get; set; }
 
+        /// <summary>
+        /// Gets or sets the explicit 0-based stream index inside an external audio input (e.g. a multi-track DD+ Atmos .mka).
+        /// </summary>
+        public int? ExternalAudioStreamIndex { get; set; }
+
+        /// <summary>
+        /// Gets or sets a value indicating whether EDL profanity muting is already handled by the external DD+ Atmos proxy.
+        /// </summary>
+        public bool ExternalAudioHandlesEdlMute { get; set; }
+
         public bool IsInputVideo { get; set; }
 
         public string OutputAudioCodec { get; set; }

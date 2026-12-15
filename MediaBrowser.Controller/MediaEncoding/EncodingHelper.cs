@@ -1395,6 +1395,11 @@ namespace MediaBrowser.Controller.MediaEncoding
                     arg.Append(' ').Append(seekAudioParam);
                 }
 
+                if (state.AvOffsetMs != 0 && IsCopyCodec(state.OutputAudioCodec))
+                {
+                    arg.Append(" -itsoffset ").Append((state.AvOffsetMs / 1000.0).ToString("0.###", CultureInfo.InvariantCulture));
+                }
+
                 arg.Append(" -i \"").Append(state.AudioStream.Path.Replace("\"", "\\\"", StringComparison.Ordinal)).Append('"');
             }
 
@@ -3189,9 +3194,9 @@ namespace MediaBrowser.Controller.MediaEncoding
 
             if (state.AudioStream is not null)
             {
-                int audioStreamIndex = FindIndex(state.MediaSource.MediaStreams, state.AudioStream);
                 if (state.AudioStream.IsExternal)
                 {
+                    int audioStreamIndex = state.ExternalAudioStreamIndex ?? FindIndex(state.MediaSource.MediaStreams, state.AudioStream);
                     bool hasExternalGraphicsSubs = state.SubtitleStream is not null
                         && ShouldEncodeSubtitle(state)
                         && state.SubtitleStream.IsExternal
@@ -3206,6 +3211,7 @@ namespace MediaBrowser.Controller.MediaEncoding
                 }
                 else
                 {
+                    int audioStreamIndex = FindIndex(state.MediaSource.MediaStreams, state.AudioStream);
                     args += string.Format(
                         CultureInfo.InvariantCulture,
                         " -map 0:{0}",
