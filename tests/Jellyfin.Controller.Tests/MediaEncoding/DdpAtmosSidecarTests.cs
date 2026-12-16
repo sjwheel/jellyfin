@@ -108,11 +108,71 @@ public class DdpAtmosSidecarTests
         var video = new MediaStream { Type = MediaStreamType.Video, Index = 0 };
         var audio = new MediaStream { Type = MediaStreamType.Audio, Index = 1, Codec = "truehd" };
         var sub = new MediaStream { Type = MediaStreamType.Subtitle, Index = 2, Codec = "pgssub" };
-        var match = new DdpAtmosSidecar.TrackMatch("dad/gits.mka", 1, 1024, "eng", 0);
+        var match = new DdpAtmosSidecar.TrackMatch("dad/gits.mka", 1, 1024, "eng", 0, 1, 1001, "New (dialnorm -31, no DRC)");
 
         var clonedAudio = DdpAtmosSidecar.CloneForStreaming(audio, match);
         var streams = new[] { video, clonedAudio, sub };
 
+        Assert.Equal(1001, clonedAudio.Index);
         Assert.Equal(2, EncodingHelper.FindIndex(streams, sub));
+    }
+
+    [Fact]
+    public void ParseIndex_And_MatchAll_MultiVariantSameSourceStream()
+    {
+        const string VariantJson = """
+            {
+              "version": 1,
+              "count": 1,
+              "entries": {
+                "parents/Ready Player One (2018) [tmdbid-333339]/Ready Player One (2018) [tmdbid-333339].mkv": {
+                  "mka_key": "parents/Ready Player One (2018) [tmdbid-333339]/Ready Player One (2018) [tmdbid-333339].mka",
+                  "size_bytes": 2150000000,
+                  "bitrate_kbps": 1024,
+                  "tracks": [
+                    { "src_stream_index": 1, "mka_track_index": 0, "language": "eng", "delay_ms": 0, "title": "Old (dialnorm -24, DRC)" },
+                    { "src_stream_index": 1, "mka_track_index": 1, "language": "eng", "delay_ms": 0, "stream_index": 1001, "title": "New (dialnorm -31, no DRC)" }
+                  ]
+                }
+              }
+            }
+            """;
+
+        var entries = DdpAtmosSidecar.ParseIndex(VariantJson);
+        var rel = "parents/Ready Player One (2018) [tmdbid-333339]/Ready Player One (2018) [tmdbid-333339].mkv";
+
+        var all = DdpAtmosSidecar.MatchAll(entries, rel, 1);
+        Assert.Equal(2, all.Count);
+        Assert.Equal(0, all[0].MkaTrackIndex);
+        Assert.Equal(1, all[0].StreamIndex);
+        Assert.Equal("Old (dialnorm -24, DRC)", all[0].Title);
+        Assert.Equal(1, all[1].MkaTrackIndex);
+        Assert.Equal(1001, all[1].StreamIndex);
+        Assert.Equal("New (dialnorm -31, no DRC)", all[1].Title);
+
+        var byIdx = DdpAtmosSidecar.MatchByStreamIndex(entries, rel, 1001);
+        Assert.NotNull(byIdx);
+        Assert.Equal(1, byIdx!.SrcStreamIndex);
+        Assert.Equal(1, byIdx.MkaTrackIndex);
+
+        var orig = new MediaStream
+        {
+            Type = MediaStreamType.Audio,
+            Index = 1,
+            Codec = "truehd",
+            Language = "eng",
+            IsDefault = true
+        };
+        var dtoOld = DdpAtmosSidecar.CloneForDto(orig, all[0]);
+        var dtoNew = DdpAtmosSidecar.CloneForDto(orig, all[1]);
+
+        Assert.Equal(1, dtoOld.Index);
+        Assert.True(dtoOld.IsDefault);
+        Assert.StartsWith("Old (dialnorm -24, DRC)", dtoOld.DisplayTitle, StringComparison.Ordinal);
+
+        Assert.Equal(1001, dtoNew.Index);
+        Assert.False(dtoNew.IsDefault);
+        Assert.StartsWith("New (dialnorm -31, no DRC)", dtoNew.DisplayTitle, StringComparison.Ordinal);
+        Assert.DoesNotContain("Default", dtoNew.DisplayTitle, StringComparison.Ordinal);
     }
 }

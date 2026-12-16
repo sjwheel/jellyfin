@@ -25,37 +25,89 @@ public static class DdpAtmosSidecar
     private static Dictionary<string, SidecarEntry> _entries = new(StringComparer.Ordinal);
 
     /// <summary>
-    /// Tries to find a pre-transcoded DD+ Atmos sidecar track matching the given source media path and audio stream index.
+    /// Tries to find the first pre-transcoded DD+ Atmos sidecar track matching the given source media path and audio stream index.
     /// </summary>
     /// <param name="mediaPath">The source media file path as Jellyfin sees it.</param>
     /// <param name="srcStreamIndex">The audio stream index inside the source container.</param>
     /// <returns>The matching sidecar track, or <c>null</c> when disabled or not present in the bucket index.</returns>
     public static TrackMatch? TryGetTrack(string? mediaPath, int srcStreamIndex)
+        => TryGetTracks(mediaPath, srcStreamIndex).FirstOrDefault();
+
+    /// <summary>
+    /// Returns all pre-transcoded DD+ Atmos sidecar tracks (including optional alternate variants) matching the given
+    /// source media path and audio stream index.
+    /// </summary>
+    /// <param name="mediaPath">The source media file path as Jellyfin sees it.</param>
+    /// <param name="srcStreamIndex">The audio stream index inside the source container.</param>
+    /// <returns>All matching sidecar tracks in index order, or an empty list.</returns>
+    public static IReadOnlyList<TrackMatch> TryGetTracks(string? mediaPath, int srcStreamIndex)
     {
-        var baseUrl = NormalizeBaseUrl(Environment.GetEnvironmentVariable("JELLYFIN_DDP_ATMOS_URL"));
-        if (string.IsNullOrEmpty(baseUrl) || string.IsNullOrEmpty(mediaPath))
-        {
-            return null;
-        }
-
-        var relPath = ToRelativePath(mediaPath, Environment.GetEnvironmentVariable("JELLYFIN_DDP_ATMOS_MEDIA_ROOT"));
-        if (string.IsNullOrEmpty(relPath))
-        {
-            return null;
-        }
-
-        var entries = Load(baseUrl);
-        return Match(entries, relPath, srcStreamIndex);
+        var entries = TryLoadForPath(mediaPath, out var relPath);
+        return entries is null || relPath is null
+            ? Array.Empty<TrackMatch>()
+            : MatchAll(entries, relPath, srcStreamIndex);
     }
 
     /// <summary>
-    /// Looks up a matching sidecar track in a parsed index dictionary.
+    /// Tries to find a pre-transcoded DD+ Atmos sidecar track by its exposed Jellyfin audio stream index
+    /// (which equals <see cref="SidecarTrack.SrcStreamIndex"/> for primary tracks or a synthetic <c>stream_index</c> for variants).
+    /// </summary>
+    /// <param name="mediaPath">The source media file path as Jellyfin sees it.</param>
+    /// <param name="streamIndex">The exposed Jellyfin audio stream index.</param>
+    /// <returns>The matching sidecar track, or <c>null</c>.</returns>
+    public static TrackMatch? TryGetByStreamIndex(string? mediaPath, int streamIndex)
+    {
+        var entries = TryLoadForPath(mediaPath, out var relPath);
+        return entries is null || relPath is null
+            ? null
+            : MatchByStreamIndex(entries, relPath, streamIndex);
+    }
+
+    /// <summary>
+    /// Looks up the first matching sidecar track in a parsed index dictionary.
     /// </summary>
     /// <param name="entries">The parsed index entries keyed by relative source path.</param>
     /// <param name="relativePath">The source path relative to the media root.</param>
     /// <param name="srcStreamIndex">The audio stream index inside the source container.</param>
     /// <returns>The matching sidecar track, or <c>null</c>.</returns>
     public static TrackMatch? Match(IReadOnlyDictionary<string, SidecarEntry> entries, string relativePath, int srcStreamIndex)
+        => MatchAll(entries, relativePath, srcStreamIndex).FirstOrDefault();
+
+    /// <summary>
+    /// Looks up all matching sidecar tracks for a source stream in a parsed index dictionary.
+    /// </summary>
+    /// <param name="entries">The parsed index entries keyed by relative source path.</param>
+    /// <param name="relativePath">The source path relative to the media root.</param>
+    /// <param name="srcStreamIndex">The audio stream index inside the source container.</param>
+    /// <returns>All matching sidecar tracks in index order.</returns>
+    public static IReadOnlyList<TrackMatch> MatchAll(IReadOnlyDictionary<string, SidecarEntry> entries, string relativePath, int srcStreamIndex)
+    {
+        if (!entries.TryGetValue(relativePath, out var entry))
+        {
+            return Array.Empty<TrackMatch>();
+        }
+
+        List<TrackMatch>? matches = null;
+        foreach (var tr in entry.Tracks)
+        {
+            if (tr.SrcStreamIndex == srcStreamIndex)
+            {
+                matches ??= new List<TrackMatch>();
+                matches.Add(ToMatch(entry, tr));
+            }
+        }
+
+        return matches is null ? Array.Empty<TrackMatch>() : matches;
+    }
+
+    /// <summary>
+    /// Looks up a sidecar track by its exposed Jellyfin audio stream index in a parsed index dictionary.
+    /// </summary>
+    /// <param name="entries">The parsed index entries keyed by relative source path.</param>
+    /// <param name="relativePath">The source path relative to the media root.</param>
+    /// <param name="streamIndex">The exposed Jellyfin audio stream index.</param>
+    /// <returns>The matching sidecar track, or <c>null</c>.</returns>
+    public static TrackMatch? MatchByStreamIndex(IReadOnlyDictionary<string, SidecarEntry> entries, string relativePath, int streamIndex)
     {
         if (!entries.TryGetValue(relativePath, out var entry))
         {
@@ -64,13 +116,34 @@ public static class DdpAtmosSidecar
 
         foreach (var tr in entry.Tracks)
         {
-            if (tr.SrcStreamIndex == srcStreamIndex)
+            if (tr.EffectiveStreamIndex == streamIndex)
             {
-                return new TrackMatch(entry.MkaKey, tr.MkaTrackIndex, entry.BitrateKbps, tr.Language, tr.DelayMs);
+                return ToMatch(entry, tr);
             }
         }
 
         return null;
+    }
+
+    private static TrackMatch ToMatch(SidecarEntry entry, SidecarTrack tr)
+        => new(entry.MkaKey, tr.MkaTrackIndex, entry.BitrateKbps, tr.Language, tr.DelayMs, tr.SrcStreamIndex, tr.EffectiveStreamIndex, tr.Title);
+
+    private static Dictionary<string, SidecarEntry>? TryLoadForPath(string? mediaPath, out string? relPath)
+    {
+        relPath = null;
+        var baseUrl = NormalizeBaseUrl(Environment.GetEnvironmentVariable("JELLYFIN_DDP_ATMOS_URL"));
+        if (string.IsNullOrEmpty(baseUrl) || string.IsNullOrEmpty(mediaPath))
+        {
+            return null;
+        }
+
+        relPath = ToRelativePath(mediaPath, Environment.GetEnvironmentVariable("JELLYFIN_DDP_ATMOS_MEDIA_ROOT"));
+        if (string.IsNullOrEmpty(relPath))
+        {
+            return null;
+        }
+
+        return Load(baseUrl);
     }
 
     /// <summary>
@@ -151,8 +224,15 @@ public static class DdpAtmosSidecar
                     var delayMs = t.TryGetProperty("delay_ms", out var dProp) && dProp.TryGetInt32(out var d)
                         ? d
                         : 0;
+                    int? streamIdx = t.TryGetProperty("stream_index", out var siProp) && siProp.TryGetInt32(out var si)
+                        ? si
+                        : null;
+                    var rawTitle = t.TryGetProperty("title", out var titleProp) && titleProp.ValueKind == JsonValueKind.String
+                        ? titleProp.GetString()?.Trim()
+                        : null;
+                    var title = string.IsNullOrEmpty(rawTitle) ? null : rawTitle;
 
-                    tracks.Add(new SidecarTrack(srcIdx, mkaTrackIdx, lang, delayMs));
+                    tracks.Add(new SidecarTrack(srcIdx, mkaTrackIdx, lang, delayMs, streamIdx, title));
                     idx++;
                 }
             }
@@ -214,10 +294,12 @@ public static class DdpAtmosSidecar
         => CloneBase(original, match, isExternal: false, externalPath: null);
 
     private static MediaStream CloneBase(MediaStream original, TrackMatch match, bool isExternal, string? externalPath)
-        => new()
+    {
+        var index = match.StreamIndex ?? original.Index;
+        return new MediaStream
         {
             Type = MediaStreamType.Audio,
-            Index = original.Index,
+            Index = index,
             Codec = "eac3",
             Profile = "Dolby Digital Plus + Dolby Atmos",
             Channels = 6,
@@ -225,8 +307,8 @@ public static class DdpAtmosSidecar
             SampleRate = 48000,
             BitRate = match.BitrateKbps * 1000,
             Language = !string.IsNullOrEmpty(original.Language) ? original.Language : match.Language,
-            Title = null,
-            IsDefault = original.IsDefault,
+            Title = !string.IsNullOrEmpty(match.Title) ? match.Title : null,
+            IsDefault = index == original.Index && original.IsDefault,
             IsForced = original.IsForced,
             IsHearingImpaired = original.IsHearingImpaired,
             LocalizedDefault = original.LocalizedDefault,
@@ -235,6 +317,7 @@ public static class DdpAtmosSidecar
             IsExternal = isExternal,
             Path = externalPath
         };
+    }
 
     private static string? NormalizeBaseUrl(string? value)
         => string.IsNullOrWhiteSpace(value) ? null : value.Trim().TrimEnd('/');
@@ -286,7 +369,21 @@ public static class DdpAtmosSidecar
     /// <param name="MkaTrackIndex">0-based audio stream index inside the <c>.mka</c>.</param>
     /// <param name="Language">ISO 639-2 language code.</param>
     /// <param name="DelayMs">Preserved A/V sync delay in milliseconds.</param>
-    public sealed record SidecarTrack(int SrcStreamIndex, int MkaTrackIndex, string? Language, int DelayMs);
+    /// <param name="StreamIndex">Optional exposed Jellyfin stream index for alternate variants; defaults to <paramref name="SrcStreamIndex"/>.</param>
+    /// <param name="Title">Optional display title prefix for distinguishing alternate variants.</param>
+    public sealed record SidecarTrack(
+        int SrcStreamIndex,
+        int MkaTrackIndex,
+        string? Language,
+        int DelayMs,
+        int? StreamIndex = null,
+        string? Title = null)
+    {
+        /// <summary>
+        /// Gets the exposed Jellyfin audio stream index for this track.
+        /// </summary>
+        public int EffectiveStreamIndex => StreamIndex ?? SrcStreamIndex;
+    }
 
     /// <summary>
     /// Resolved sidecar track for a specific source stream.
@@ -296,5 +393,16 @@ public static class DdpAtmosSidecar
     /// <param name="BitrateKbps">Audio bitrate in kbps.</param>
     /// <param name="Language">ISO 639-2 language code.</param>
     /// <param name="DelayMs">Preserved A/V sync delay in milliseconds.</param>
-    public sealed record TrackMatch(string MkaKey, int MkaTrackIndex, int BitrateKbps, string? Language, int DelayMs);
+    /// <param name="SrcStreamIndex">Optional matching stream index in the source MKV.</param>
+    /// <param name="StreamIndex">Optional exposed Jellyfin audio stream index.</param>
+    /// <param name="Title">Optional display title prefix.</param>
+    public sealed record TrackMatch(
+        string MkaKey,
+        int MkaTrackIndex,
+        int BitrateKbps,
+        string? Language,
+        int DelayMs,
+        int? SrcStreamIndex = null,
+        int? StreamIndex = null,
+        string? Title = null);
 }

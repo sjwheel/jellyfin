@@ -305,19 +305,26 @@ public static class SingleAudioTrack
         var chosenMatched = false;
         foreach (var stream in streams)
         {
-            if (stream.Type == MediaStreamType.Audio
-                && DdpAtmosSidecar.TryGetTrack(mediaPath, stream.Index) is { } match)
+            if (stream.Type == MediaStreamType.Audio)
             {
-                updated.Add(DdpAtmosSidecar.CloneForDto(stream, match));
-                if (chosenIndex.HasValue && stream.Index == chosenIndex.Value)
+                var matches = DdpAtmosSidecar.TryGetTracks(mediaPath, stream.Index);
+                if (matches.Count > 0)
                 {
-                    chosenMatched = true;
+                    foreach (var match in matches)
+                    {
+                        var cloned = DdpAtmosSidecar.CloneForDto(stream, match);
+                        updated.Add(cloned);
+                        if (chosenIndex.HasValue && cloned.Index == chosenIndex.Value)
+                        {
+                            chosenMatched = true;
+                        }
+                    }
+
+                    continue;
                 }
             }
-            else
-            {
-                updated.Add(stream);
-            }
+
+            updated.Add(stream);
         }
 
         return (updated, chosenMatched);

@@ -209,14 +209,27 @@ public class MediaInfoController : BaseJellyfinApiController
                 var sourceAudioStreamIndex = audioStreamIndex;
                 var singleAudio = false;
                 var chosenHasDdpAtmosSidecar = false;
-                if (singleAudioClient && SingleAudioTrack.ApplyOptionsTo(mediaSource, user?.AudioLanguagePreference, audioStreamIndex) is { } bestAudio)
+                var requestedVariant = singleAudioClient && audioStreamIndex.HasValue
+                    ? DdpAtmosSidecar.TryGetByStreamIndex(mediaSource.Path, audioStreamIndex.Value)
+                    : null;
+                var resolveAudioIndex = requestedVariant?.SrcStreamIndex ?? audioStreamIndex;
+                if (singleAudioClient && SingleAudioTrack.ApplyOptionsTo(mediaSource, user?.AudioLanguagePreference, resolveAudioIndex) is { } bestAudio)
                 {
-                    sourceAudioStreamIndex = bestAudio.Index;
+                    if (requestedVariant is not null && requestedVariant.SrcStreamIndex == bestAudio.Index)
+                    {
+                        sourceAudioStreamIndex = requestedVariant.StreamIndex ?? bestAudio.Index;
+                        mediaSource.DefaultAudioStreamIndex = sourceAudioStreamIndex;
+                    }
+                    else
+                    {
+                        sourceAudioStreamIndex = bestAudio.Index;
+                    }
+
                     singleAudio = true;
                     (mediaSource.MediaStreams, chosenHasDdpAtmosSidecar) = SingleAudioTrack.SubstituteDdpAtmosForDto(
                         mediaSource.MediaStreams,
                         mediaSource.Path,
-                        bestAudio.Index);
+                        sourceAudioStreamIndex);
                 }
 
                 var disableAudioCopy = (edlMute || avOffset) && !chosenHasDdpAtmosSidecar;
