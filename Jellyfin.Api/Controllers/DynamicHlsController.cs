@@ -1735,7 +1735,7 @@ public class DynamicHlsController : BaseJellyfinApiController
             threads,
             mapArgs,
             GetVideoArguments(state, startNumber, isEventPlaylist, segmentContainer),
-            GetAudioArguments(state),
+            GetAudioArguments(state, segmentContainer),
             maxMuxingQueueSize,
             state.SegmentLength.ToString(CultureInfo.InvariantCulture),
             segmentFormat,
@@ -1751,8 +1751,9 @@ public class DynamicHlsController : BaseJellyfinApiController
     /// Gets the audio arguments for transcoding.
     /// </summary>
     /// <param name="state">The <see cref="StreamState"/>.</param>
+    /// <param name="segmentContainer">The normalized HLS segment container.</param>
     /// <returns>The command line arguments for audio transcoding.</returns>
-    private string GetAudioArguments(StreamState state)
+    private string GetAudioArguments(StreamState state, string segmentContainer)
     {
         if (state.AudioStream is null)
         {
@@ -1868,7 +1869,7 @@ public class DynamicHlsController : BaseJellyfinApiController
             args += " -ar 48000";
         }
 
-        args += _encodingHelper.GetAudioFilterParam(state, _encodingOptions);
+        args += _encodingHelper.GetAudioFilterParam(state, _encodingOptions, segmentContainer);
 
         return args;
     }

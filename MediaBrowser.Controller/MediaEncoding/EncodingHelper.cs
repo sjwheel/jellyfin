@@ -2957,11 +2957,36 @@ namespace MediaBrowser.Controller.MediaEncoding
             return null;
         }
 
-        public string GetAudioFilterParam(EncodingJobInfo state, EncodingOptions encodingOptions)
+        /// <summary>
+        /// Gets a value indicating whether an fMP4 HLS audio transcode needs leading-silence padding from PTS 0.
+        /// FFmpeg's MP4 muxer cannot write the dec3/dac3 atom in moov until at least one E-AC-3/AC-3 packet
+        /// has been parsed; if a track starts after the first HLS segment boundary (e.g. a delayed dub track),
+        /// hlsenc ignores the flush error and writes a truncated, unplayable init segment (-1.mp4).
+        /// </summary>
+        /// <param name="state">The encoding job info.</param>
+        /// <param name="segmentContainer">The normalized HLS segment container.</param>
+        /// <returns><c>true</c> if leading silence should be padded from PTS 0.</returns>
+        public static bool ShouldPadLeadingAudioSilence(EncodingJobInfo state, string segmentContainer)
+            => state is not null
+                && state.TranscodingType != TranscodingJobType.Progressive
+                && string.Equals(segmentContainer, "mp4", StringComparison.OrdinalIgnoreCase)
+                && (state.StartTimeTicks ?? 0) == 0
+                && !IsCopyCodec(state.OutputAudioCodec)
+                && (string.Equals(state.ActualOutputAudioCodec, "eac3", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(state.ActualOutputAudioCodec, "ac3", StringComparison.OrdinalIgnoreCase));
+
+        public string GetAudioFilterParam(EncodingJobInfo state, EncodingOptions encodingOptions, string segmentContainer = null)
         {
             var channels = state.OutputAudioChannels;
 
             var filters = new List<string>();
+
+            if (ShouldPadLeadingAudioSilence(state, segmentContainer))
+            {
+                // Pad silence from PTS 0 when the first audio frame is delayed (>100ms),
+                // leaving normal start-at-0 tracks bit-identical (min_comp=0.1, no soft resampling).
+                filters.Add("aresample=first_pts=0:min_comp=0.1");
+            }
 
             if (channels is 2 && state.AudioStream?.Channels is > 2)
             {
