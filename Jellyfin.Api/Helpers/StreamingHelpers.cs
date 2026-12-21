@@ -18,6 +18,7 @@ using MediaBrowser.Controller.MediaEncoding;
 using MediaBrowser.Controller.Streaming;
 using MediaBrowser.Model.Dlna;
 using MediaBrowser.Model.Dto;
+using MediaBrowser.Model.Entities;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Net.Http.Headers;
 
@@ -154,6 +155,7 @@ public static class StreamingHelpers
 
         // Single audio track mode: play the requested track if it is offered (else the user's default) as E-AC-3 (or copy E-AC-3/AC-3).
         var singleAudio = false;
+        MediaStream? ddpAudioOverride = null;
         var clientName = httpContext.User.GetClient();
         var deviceName = httpContext.User.GetDevice();
         if (!streamingRequest.Static
@@ -161,44 +163,26 @@ public static class StreamingHelpers
             && mediaSource is not null
             && SingleAudioTrack.AppliesToClient(clientName, deviceName))
         {
-            var requestedVariant = streamingRequest.AudioStreamIndex.HasValue
-                ? DdpAtmosSidecar.TryGetByStreamIndex(mediaSource.Path, streamingRequest.AudioStreamIndex.Value)
-                : null;
-            var resolveAudioIndex = requestedVariant?.SrcStreamIndex ?? streamingRequest.AudioStreamIndex;
-            if (SingleAudioTrack.Resolve(mediaSource.MediaStreams, mediaSource.Path, state.User?.AudioLanguagePreference, resolveAudioIndex).Chosen is { } bestAudio)
-            {
-                singleAudio = true;
-                var ddpAtmosMatch = requestedVariant is not null && requestedVariant.SrcStreamIndex == bestAudio.Index
-                    ? requestedVariant
-                    : DdpAtmosSidecar.TryGetTrack(mediaSource.Path, bestAudio.Index);
-                if (ddpAtmosMatch is not null)
-                {
-                    var hasEdlMute = EdlMute.AppliesToClient(clientName, deviceName)
-                        && EdlMute.GetMuteWindows(mediaSource.Path).Count > 0;
-                    var ddpAudio = DdpAtmosSidecar.CloneForStreaming(bestAudio, ddpAtmosMatch);
-                    mediaSource.MediaStreams = mediaSource.MediaStreams
-                        .Select(s => s.Type == MediaBrowser.Model.Entities.MediaStreamType.Audio && s.Index == bestAudio.Index ? ddpAudio : s)
-                        .ToList();
-                    bestAudio = ddpAudio;
-                    state.ExternalAudioPath = DdpAtmosSidecar.BuildProxyUrl(ddpAtmosMatch.MkaKey, hasEdlMute);
-                    state.ExternalAudioStreamIndex = ddpAtmosMatch.MkaTrackIndex;
-                    state.ExternalAudioHandlesEdlMute = hasEdlMute;
-                }
-
-                streamingRequest.AudioStreamIndex = bestAudio.Index;
-                streamingRequest.AudioCodec = SingleAudioTrack.OutputCodecs[0];
-                streamingRequest.AudioChannels = null;
-                streamingRequest.MaxAudioChannels = 6;
-                streamingRequest.TranscodingMaxAudioChannels = 6;
-                streamingRequest.AudioBitRate = Math.Max(SingleAudioTrack.Bitrate, bestAudio.BitRate ?? 0);
-                state.SupportedAudioCodecs = SingleAudioTrack.OutputCodecs;
-                state.Request.AudioCodec = SingleAudioTrack.OutputCodecs[0];
-            }
+            (singleAudio, ddpAudioOverride) = ApplySingleAudioAndDdpAtmos(
+                state,
+                streamingRequest,
+                mediaSource,
+                DdpAtmosSidecar.TryGetByStreamIndex,
+                DdpAtmosSidecar.TryGetTrack,
+                DdpAtmosSidecar.BuildProxyUrl,
+                () => EdlMute.AppliesToClient(clientName, deviceName) && EdlMute.GetMuteWindows(mediaSource.Path).Count > 0);
         }
 
         var encodingOptions = serverConfigurationManager.GetEncodingOptions();
 
         encodingHelper.AttachMediaSourceInfo(state, encodingOptions, mediaSource, url);
+
+        if (ddpAudioOverride is not null)
+        {
+            // Apply the cloned DD+ Atmos stream to state.AudioStream without mutating
+            // mediaSource.MediaStreams (which TranscodingJob caches across HLS segment requests).
+            state.AudioStream = ddpAudioOverride;
+        }
 
         if (singleAudio)
         {
@@ -341,6 +325,49 @@ public static class StreamingHelpers
         state.OutputFilePath = GetOutputFilePath(state, ext, serverConfigurationManager, streamingRequest.DeviceId, streamingRequest.PlaySessionId);
 
         return state;
+    }
+
+    internal static (bool SingleAudio, MediaStream? DdpAudioOverride) ApplySingleAudioAndDdpAtmos(
+        StreamState state,
+        StreamingRequestDto streamingRequest,
+        MediaSourceInfo mediaSource,
+        Func<string?, int, DdpAtmosSidecar.TrackMatch?> tryGetByStreamIndex,
+        Func<string?, int, DdpAtmosSidecar.TrackMatch?> tryGetTrack,
+        Func<string, bool, string> buildProxyUrl,
+        Func<bool> hasEdlMute)
+    {
+        var requestedVariant = streamingRequest.AudioStreamIndex.HasValue
+            ? tryGetByStreamIndex(mediaSource.Path, streamingRequest.AudioStreamIndex.Value)
+            : null;
+        var resolveAudioIndex = requestedVariant?.SrcStreamIndex ?? streamingRequest.AudioStreamIndex;
+        if (SingleAudioTrack.Resolve(mediaSource.MediaStreams, mediaSource.Path, state.User?.AudioLanguagePreference, resolveAudioIndex).Chosen is not { } bestAudio)
+        {
+            return (false, null);
+        }
+
+        MediaStream? ddpAudioOverride = null;
+        var ddpAtmosMatch = requestedVariant is not null && requestedVariant.SrcStreamIndex == bestAudio.Index
+            ? requestedVariant
+            : tryGetTrack(mediaSource.Path, bestAudio.Index);
+        if (ddpAtmosMatch is not null)
+        {
+            var edlMute = hasEdlMute();
+            ddpAudioOverride = DdpAtmosSidecar.CloneForStreaming(bestAudio, ddpAtmosMatch);
+            bestAudio = ddpAudioOverride;
+            state.ExternalAudioPath = buildProxyUrl(ddpAtmosMatch.MkaKey, edlMute);
+            state.ExternalAudioStreamIndex = ddpAtmosMatch.MkaTrackIndex;
+            state.ExternalAudioHandlesEdlMute = edlMute;
+        }
+
+        streamingRequest.AudioStreamIndex = bestAudio.Index;
+        streamingRequest.AudioCodec = SingleAudioTrack.OutputCodecs[0];
+        streamingRequest.AudioChannels = null;
+        streamingRequest.MaxAudioChannels = 6;
+        streamingRequest.TranscodingMaxAudioChannels = 6;
+        streamingRequest.AudioBitRate = Math.Max(SingleAudioTrack.Bitrate, bestAudio.BitRate ?? 0);
+        state.SupportedAudioCodecs = SingleAudioTrack.OutputCodecs;
+        state.Request.AudioCodec = SingleAudioTrack.OutputCodecs[0];
+        return (true, ddpAudioOverride);
     }
 
     /// <summary>

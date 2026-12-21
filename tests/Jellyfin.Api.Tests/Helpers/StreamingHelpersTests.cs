@@ -152,4 +152,121 @@ public class StreamingHelpersTests
 
         Assert.NotEqual(p1, p2);
     }
+
+    [Fact]
+    public void ApplySingleAudioAndDdpAtmos_ReusedMediaSourceWithSecondary71Eac3_PreservesAtmosAcrossSegments()
+    {
+        const string MediaPath = "/media/movies/kids/Toy Story 4 (2019) [tmdbid-301528]/Toy Story 4 (2019) [tmdbid-301528].mkv";
+        const string MkaKey = "kids/Toy Story 4 (2019) [tmdbid-301528]/Toy Story 4 (2019) [tmdbid-301528].mka";
+
+        // Matches Toy Story 4's layout: TrueHD 7.1 Atmos (stream 1), AC-3 5.1 (stream 2), E-AC-3 7.1 (stream 3).
+        var sharedMediaSource = new MediaSourceInfo
+        {
+            Path = MediaPath,
+            MediaStreams = new List<MediaStream>
+            {
+                new() { Type = MediaStreamType.Video, Index = 0, Codec = "hevc" },
+                new() { Type = MediaStreamType.Audio, Index = 1, Codec = "truehd", Profile = "Dolby TrueHD + Dolby Atmos", Channels = 8, Language = "eng", IsDefault = true },
+                new() { Type = MediaStreamType.Audio, Index = 2, Codec = "ac3", Channels = 6, BitRate = 640000, Language = "eng" },
+                new() { Type = MediaStreamType.Audio, Index = 3, Codec = "eac3", Channels = 8, BitRate = 1024000, Language = "eng" }
+            }
+        };
+
+        var match = new DdpAtmosSidecar.TrackMatch(MkaKey, 0, 1024, "eng", 0, SrcStreamIndex: 1, StreamIndex: 1);
+        DdpAtmosSidecar.TrackMatch? ByStream(string? p, int idx) => p == MediaPath && idx == 1 ? match : null;
+        DdpAtmosSidecar.TrackMatch? ByTrack(string? p, int idx) => p == MediaPath && idx == 1 ? match : null;
+        static string BuildUrl(string key, bool edl) => DdpAtmosSidecar.BuildUrl("http://127.0.0.1:8098", key, edl);
+
+        // Simulate segment 0.ts followed by segment 1.ts reusing currentJob.MediaSource.
+        for (var seg = 0; seg < 2; seg++)
+        {
+            var req = new HlsVideoRequestDto
+            {
+                DeviceId = "gtv-streamer",
+                PlaySessionId = "session-ts4",
+                AudioStreamIndex = 1,
+                AudioCodec = "copy"
+            };
+            using var state = new StreamState(
+                new Mock<IMediaSourceManager>().Object,
+                TranscodingJobType.Hls,
+                new Mock<ITranscodeManager>().Object)
+            {
+                Request = req,
+                MediaSource = sharedMediaSource,
+                IsInputVideo = true
+            };
+
+            var (singleAudio, ddpOverride) = StreamingHelpers.ApplySingleAudioAndDdpAtmos(
+                state, req, sharedMediaSource, ByStream, ByTrack, BuildUrl, () => true);
+
+            Assert.True(singleAudio);
+            Assert.NotNull(ddpOverride);
+            Assert.Equal(1, req.AudioStreamIndex);
+            Assert.Equal("eac3", ddpOverride!.Codec);
+            Assert.Equal("Dolby Digital Plus + Dolby Atmos", ddpOverride.Profile);
+            Assert.Equal(6, ddpOverride.Channels);
+            Assert.Equal(0, state.ExternalAudioStreamIndex);
+            Assert.True(state.ExternalAudioHandlesEdlMute);
+            Assert.EndsWith("?edl=1", state.ExternalAudioPath, System.StringComparison.Ordinal);
+
+            // Cached MediaSource.MediaStreams must remain unmutated so subsequent segments rank stream 1 as TrueHD 7.1.
+            Assert.Equal("truehd", sharedMediaSource.MediaStreams[1].Codec);
+            Assert.Equal(8, sharedMediaSource.MediaStreams[1].Channels);
+        }
+    }
+
+    [Fact]
+    public void ApplySingleAudioAndDdpAtmos_ReusedMediaSourceWithSyntheticVariantIndex_PreservesVariantAcrossSegments()
+    {
+        const string MediaPath = "/media/movies/parents/Ready Player One (2018) [tmdbid-333339]/Ready Player One (2018) [tmdbid-333339].mkv";
+        const string MkaKey = "parents/Ready Player One (2018) [tmdbid-333339]/Ready Player One (2018) [tmdbid-333339].mka";
+
+        var sharedMediaSource = new MediaSourceInfo
+        {
+            Path = MediaPath,
+            MediaStreams = new List<MediaStream>
+            {
+                new() { Type = MediaStreamType.Video, Index = 0, Codec = "hevc" },
+                new() { Type = MediaStreamType.Audio, Index = 1, Codec = "truehd", Profile = "Dolby TrueHD + Dolby Atmos", Channels = 8, Language = "eng", IsDefault = true },
+                new() { Type = MediaStreamType.Audio, Index = 3, Codec = "dts", Profile = "DTS-HD MA", Channels = 6, Language = "eng" }
+            }
+        };
+
+        var variant = new DdpAtmosSidecar.TrackMatch(MkaKey, 1, 1024, "eng", 0, SrcStreamIndex: 1, StreamIndex: 1001, Title: "New (dialnorm -31, no DRC)");
+        DdpAtmosSidecar.TrackMatch? ByStream(string? p, int idx) => p == MediaPath && idx == 1001 ? variant : null;
+        DdpAtmosSidecar.TrackMatch? ByTrack(string? p, int idx) => null;
+        static string BuildUrl(string key, bool edl) => DdpAtmosSidecar.BuildUrl("http://127.0.0.1:8098", key, edl);
+
+        for (var seg = 0; seg < 2; seg++)
+        {
+            var req = new HlsVideoRequestDto
+            {
+                DeviceId = "gtv-streamer",
+                PlaySessionId = "session-rpo",
+                AudioStreamIndex = 1001,
+                AudioCodec = "copy"
+            };
+            using var state = new StreamState(
+                new Mock<IMediaSourceManager>().Object,
+                TranscodingJobType.Hls,
+                new Mock<ITranscodeManager>().Object)
+            {
+                Request = req,
+                MediaSource = sharedMediaSource,
+                IsInputVideo = true
+            };
+
+            var (singleAudio, ddpOverride) = StreamingHelpers.ApplySingleAudioAndDdpAtmos(
+                state, req, sharedMediaSource, ByStream, ByTrack, BuildUrl, () => false);
+
+            Assert.True(singleAudio);
+            Assert.NotNull(ddpOverride);
+            Assert.Equal(1001, req.AudioStreamIndex);
+            Assert.Equal(1001, ddpOverride!.Index);
+            Assert.Equal(1, state.ExternalAudioStreamIndex);
+            Assert.Equal(1, sharedMediaSource.MediaStreams[1].Index);
+            Assert.Equal("truehd", sharedMediaSource.MediaStreams[1].Codec);
+        }
+    }
 }
