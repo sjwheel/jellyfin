@@ -1,6 +1,6 @@
 # Patched jellyfin-ffmpeg8 (github.com/sjwheel/jellyfin-ffmpeg, adds dovi_rpu convert=p81).
 # Tag = fork commit; built by Tekton, recorded in sjwheel/ansi pins/jellyfin-ffmpeg-deb.txt.
-ARG FFMPEG_DEB=harbor.sjwheel.net/jellyfin/jellyfin-ffmpeg-deb:b5f5e79cb08d769137f516aae2a5ff33b42fc1e2
+ARG FFMPEG_DEB=harbor.sjwheel.net/jellyfin/jellyfin-ffmpeg-deb:80bab1aeea2217fd894a8c22e403f7a878b03dac
 
 FROM ${FFMPEG_DEB} AS ffmpeg-deb
 
