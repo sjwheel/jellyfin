@@ -184,6 +184,19 @@ public class DynamicHlsHelper
             queryString += "&AllowVideoStreamCopy=false";
         }
 
+        // Dolby Vision profile 7 converted to 8.1: force fMP4 segments (default; FFmpeg:doviP81SegmentContainer=ts
+        // opts out). Media3 hands the renderer the extractor's format, not the playlist's: TS yields video/hevc
+        // (HEVC decoder, HDR10 only), while fMP4's dvh1/dvvC yields video/dolby-vision and the DV decoder.
+        var isDoviConvertedToP81 = _encodingHelper.IsDoviConvertedToP81(state);
+        if (isDoviConvertedToP81
+            && _encodingHelper.ForceFmp4ForDoviP81
+            && !string.Equals(state.Request.SegmentContainer, "mp4", StringComparison.OrdinalIgnoreCase))
+        {
+            var fmp4Query = Microsoft.AspNetCore.WebUtilities.QueryHelpers.ParseQuery(queryString);
+            fmp4Query["SegmentContainer"] = "mp4";
+            queryString = Microsoft.AspNetCore.WebUtilities.QueryHelpers.AddQueryString(string.Empty, fmp4Query);
+        }
+
         // Main stream
         var baseUrl = isLiveStream ? "live.m3u8" : "main.m3u8";
         var playlistUrl = baseUrl + queryString;
@@ -230,7 +243,12 @@ public class DynamicHlsHelper
 
         var basicPlaylist = AppendPlaylist(builder, state, playlistUrl, totalBitrate, subtitleGroup);
 
-        if (state.VideoStream is not null && state.VideoRequest is not null)
+        // SDR entrances exist for clients that cannot show the HDR copy. When the client has declared support for
+        // the copied range (e.g. hevc-rangetype contains HDR10), they only give hls.js/ExoPlayer a same-bandwidth
+        // level to drop to after a slow fragment, which turns a remux into a tone-mapped SDR transcode (tasks#329).
+        var clientSupportsCopiedHdr = ClientSupportsCopiedHdrRange(state);
+
+        if (state.VideoStream is not null && state.VideoRequest is not null && !clientSupportsCopiedHdr)
         {
             var encodingOptions = _serverConfigurationManager.GetEncodingOptions();
 
@@ -246,6 +264,7 @@ public class DynamicHlsHelper
                 var isEncodingAllowed = isAv1EncodingAllowed || isHevcEncodingAllowed;
 
                 if (isEncodingAllowed
+                    && !isDoviConvertedToP81
                     && EncodingHelper.IsCopyCodec(state.OutputVideoCodec)
                     && state.VideoStream.VideoRange == VideoRange.HDR)
                 {
@@ -259,16 +278,31 @@ public class DynamicHlsHelper
 
                     var sdrVideoUrl = Microsoft.AspNetCore.WebUtilities.QueryHelpers.AddQueryString(baseUrl, sdrPlaylistQuery);
 
+                    // Describe the entrance by its own profile (main) so the HDR10 re-encode check sees it as SDR.
+                    var profileKey = sdrVideoCodec + "-profile";
+                    var hadProfile = state.BaseRequest.StreamOptions.TryGetValue(profileKey, out var originalProfile);
+                    state.BaseRequest.StreamOptions[profileKey] = "main";
+
                     // HACK: Use the same bitrate so that the client can choose by other attributes, such as color range.
                     AppendPlaylist(builder, state, sdrVideoUrl, totalBitrate, subtitleGroup);
 
-                    // Restore the video codec
+                    // Restore the video codec and profile
                     state.OutputVideoCodec = "copy";
+                    if (hadProfile)
+                    {
+                        state.BaseRequest.StreamOptions[profileKey] = originalProfile!;
+                    }
+                    else
+                    {
+                        state.BaseRequest.StreamOptions.Remove(profileKey);
+                    }
                 }
             }
 
             // Provide H.264 SDR entrance for backward compatibility.
-            if (EncodingHelper.IsCopyCodec(state.OutputVideoCodec)
+            // Not for converted DV 8.1: players rank the SDR entrance above DV and silently drop to an SDR transcode.
+            if (!isDoviConvertedToP81
+                && EncodingHelper.IsCopyCodec(state.OutputVideoCodec)
                 && state.VideoStream.VideoRange == VideoRange.HDR)
             {
                 // Force H.264 and disable video stream copy.
@@ -434,6 +468,44 @@ public class DynamicHlsHelper
     }
 
     /// <summary>
+    /// Whether the video is HDR, copied, and the client lists the copied range type for the output codec.
+    /// </summary>
+    /// <param name="state">StreamState of the current stream.</param>
+    /// <returns><c>true</c> if the SDR entrances are unnecessary for this client.</returns>
+    private static bool ClientSupportsCopiedHdrRange(StreamState state)
+    {
+        if (state.VideoStream is null
+            || state.VideoStream.VideoRange != VideoRange.HDR
+            || !EncodingHelper.IsCopyCodec(state.OutputVideoCodec))
+        {
+            return false;
+        }
+
+        var requested = state.GetRequestedRangeTypes(state.ActualOutputVideoCodec);
+        if (requested.Length == 0)
+        {
+            return false;
+        }
+
+        var sourceType = state.VideoStream.VideoRangeType;
+        bool Has(string name) => requested.Contains(name, StringComparer.OrdinalIgnoreCase);
+
+        if (Has(sourceType.ToString()))
+        {
+            return true;
+        }
+
+        // DV is stripped on copy when the client does not list it, leaving the base layer.
+        return sourceType switch
+        {
+            VideoRangeType.HDR10 or VideoRangeType.DOVIWithHDR10 or VideoRangeType.DOVIWithEL => Has("HDR10"),
+            VideoRangeType.HDR10Plus or VideoRangeType.DOVIWithHDR10Plus or VideoRangeType.DOVIWithELHDR10Plus => Has("HDR10Plus") || Has("HDR10"),
+            VideoRangeType.HLG or VideoRangeType.DOVIWithHLG => Has("HLG"),
+            _ => false
+        };
+    }
+
+    /// <summary>
     /// Appends a VIDEO-RANGE field containing the range of the output video stream.
     /// </summary>
     /// <seealso cref="AppendPlaylist(StringBuilder, StreamState, string, int, string)"/>
@@ -467,9 +539,14 @@ public class DynamicHlsHelper
                     }
                 }
             }
+            else if (_encodingHelper.IsHdr10PassthroughTranscode(state, _serverConfigurationManager.GetEncodingOptions()))
+            {
+                // HDR10 sources re-encoded to HEVC Main10 for HDR10 clients.
+                builder.Append(",VIDEO-RANGE=PQ");
+            }
             else
             {
-                // Currently we only encode to SDR.
+                // Otherwise we only encode to SDR.
                 builder.Append(",VIDEO-RANGE=SDR");
             }
         }
@@ -549,9 +626,11 @@ public class DynamicHlsHelper
 
         void AppendDvString()
         {
-            var dvProfile = state.VideoStream.DvProfile;
+            // Profile 7 converted on the fly is delivered as 8.1 (HDR10-compatible base layer).
+            var convertedToP81 = _encodingHelper.IsDoviConvertedToP81(state);
+            var dvProfile = convertedToP81 ? 8 : state.VideoStream.DvProfile;
             var dvLevel = state.VideoStream.DvLevel;
-            var dvRangeString = state.VideoStream.VideoRangeType switch
+            var dvRangeString = convertedToP81 ? "db1p" : state.VideoStream.VideoRangeType switch
             {
                 VideoRangeType.DOVIWithHDR10 => "db1p",
                 VideoRangeType.DOVIWithHLG => "db4h",
@@ -816,6 +895,11 @@ public class DynamicHlsHelper
                 || string.Equals(state.ActualOutputVideoCodec, "av1", StringComparison.OrdinalIgnoreCase))
             {
                 profileString ??= "main";
+            }
+
+            if (_encodingHelper.IsHdr10PassthroughTranscode(state, _serverConfigurationManager.GetEncodingOptions()))
+            {
+                profileString = "main10";
             }
         }
 

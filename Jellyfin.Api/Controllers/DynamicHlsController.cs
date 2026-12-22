@@ -15,6 +15,7 @@ using Jellyfin.Api.Models.StreamingDtos;
 using Jellyfin.Data.Enums;
 using Jellyfin.Extensions;
 using Jellyfin.MediaEncoding.Hls.Playlist;
+using MediaBrowser.Common;
 using MediaBrowser.Common.Configuration;
 using MediaBrowser.Controller.Configuration;
 using MediaBrowser.Controller.Library;
@@ -43,6 +44,7 @@ public class DynamicHlsController : BaseJellyfinApiController
     private const EncoderPreset DefaultVodEncoderPreset = EncoderPreset.veryfast;
     private const EncoderPreset DefaultEventEncoderPreset = EncoderPreset.superfast;
     private const TranscodingJobType TranscodingJobType = MediaBrowser.Controller.MediaEncoding.TranscodingJobType.Hls;
+    private const int MaxSegmentFfmpegStartAttempts = 3;
 
     private readonly Version _minFFmpegFlacInMp4 = new Version(6, 0);
     private readonly Version _minFFmpegX265BframeInFmp4 = new Version(7, 0, 1);
@@ -1455,41 +1457,52 @@ public class DynamicHlsController : BaseJellyfinApiController
 
         var segmentExtension = EncodingHelper.GetSegmentFileExtension(state.Request.SegmentContainer);
 
-        // Keep segment selection and transcoding replacement under the same playlist lock.
-        // An out-of-order request must not replace a job while another request is using its output.
-        using (await _transcodeManager.LockAsync(playlistPath, cancellationToken).ConfigureAwait(false))
+        // Keep segment selection and transcoding replacement under the same session/playlist lock.
+        // An out-of-order request (including across variant switches sharing a PlaySessionId)
+        // must not replace a job while another request is using its output.
+        var lockKey = string.IsNullOrWhiteSpace(streamingRequest.PlaySessionId)
+            ? playlistPath
+            : streamingRequest.PlaySessionId;
+        using (await _transcodeManager.LockAsync(lockKey, HttpContext.RequestAborted).ConfigureAwait(false))
         {
-            TranscodingJob? job;
+            TranscodingJob? job = null;
             var startTranscoding = false;
-            if (System.IO.File.Exists(segmentPath))
+            if (IsCompleteSegment(segmentPath, segmentExtension, out _))
             {
                 job = _transcodeManager.OnTranscodeBeginRequest(playlistPath, TranscodingJobType);
-                _logger.LogDebug("returning {0} [it exists]", segmentPath);
-                return await GetSegmentResult(state, playlistPath, segmentPath, segmentExtension, segmentId, job, cancellationToken).ConfigureAwait(false);
+                _logger.LogInformation("returning {0} [it exists]", segmentPath);
+                return await GetSegmentResult(state, playlistPath, segmentPath, segmentExtension, segmentId, job, HttpContext.RequestAborted).ConfigureAwait(false);
             }
 
+            var currentJob = _transcodeManager.GetTranscodingJob(playlistPath, TranscodingJobType);
             var currentTranscodingIndex = GetCurrentTranscodingIndex(playlistPath, segmentExtension);
             var segmentGapRequiringTranscodingChange = 24 / state.SegmentLength;
 
             if (segmentId == -1)
             {
-                _logger.LogDebug("Starting transcoding because fmp4 init file is being requested");
-                startTranscoding = true;
-                segmentId = 0;
+                if (currentJob is null || currentJob.HasExited)
+                {
+                    _logger.LogInformation("Starting transcoding because fmp4 init file is being requested and no active job exists");
+                    startTranscoding = true;
+                }
+                else
+                {
+                    _logger.LogInformation("fmp4 init file requested while transcoding job {JobId} is already running", currentJob.Id);
+                }
             }
             else if (currentTranscodingIndex is null)
             {
-                _logger.LogDebug("Starting transcoding because currentTranscodingIndex=null");
+                _logger.LogInformation("Starting transcoding because currentTranscodingIndex=null, requestedIndex={0}", segmentId);
                 startTranscoding = true;
             }
             else if (segmentId < currentTranscodingIndex.Value)
             {
-                _logger.LogDebug("Starting transcoding because requestedIndex={0} and currentTranscodingIndex={1}", segmentId, currentTranscodingIndex);
+                _logger.LogInformation("Starting transcoding because requestedIndex={0} and currentTranscodingIndex={1}", segmentId, currentTranscodingIndex);
                 startTranscoding = true;
             }
             else if (segmentId - currentTranscodingIndex.Value > segmentGapRequiringTranscodingChange)
             {
-                _logger.LogDebug("Starting transcoding because segmentGap is {0} and max allowed gap is {1}. requestedIndex={2}", segmentId - currentTranscodingIndex.Value, segmentGapRequiringTranscodingChange, segmentId);
+                _logger.LogInformation("Starting transcoding because segmentGap is {0} and max allowed gap is {1}. requestedIndex={2}", segmentId - currentTranscodingIndex.Value, segmentGapRequiringTranscodingChange, segmentId);
                 startTranscoding = true;
             }
 
@@ -1498,27 +1511,76 @@ public class DynamicHlsController : BaseJellyfinApiController
                 // If the playlist doesn't already exist, startup ffmpeg
                 try
                 {
-                    var currentJob = _transcodeManager.GetTranscodingJob(playlistPath, TranscodingJobType);
-                    await WaitForActiveTranscodingRequests(currentJob, cancellationToken).ConfigureAwait(false);
+                    await WaitForActiveTranscodingRequests(currentJob, HttpContext.RequestAborted).ConfigureAwait(false);
+
+                    var previousJob = !string.IsNullOrWhiteSpace(streamingRequest.PlaySessionId)
+                        ? _transcodeManager.GetTranscodingJob(streamingRequest.PlaySessionId)
+                        : null;
+                    if (previousJob is not null && !ReferenceEquals(previousJob, currentJob))
+                    {
+                        await WaitForActiveTranscodingRequests(previousJob, HttpContext.RequestAborted).ConfigureAwait(false);
+                    }
+
+                    var previousPlaylistPath = previousJob?.Path;
 
                     await _transcodeManager.KillTranscodingJobs(streamingRequest.DeviceId, streamingRequest.PlaySessionId, p => false)
                         .ConfigureAwait(false);
+
+                    if (!string.IsNullOrEmpty(previousPlaylistPath)
+                        && !string.Equals(previousPlaylistPath, playlistPath, StringComparison.OrdinalIgnoreCase))
+                    {
+                        await DeletePlaylistFiles(previousPlaylistPath).ConfigureAwait(false);
+                    }
 
                     if (currentTranscodingIndex.HasValue)
                     {
                         await DeleteLastFile(playlistPath, segmentExtension, 0).ConfigureAwait(false);
                     }
 
+                    // Segments at or after the new start that the killed job already wrote would be
+                    // taken as "existing" and then wait for a successor only the new job can write,
+                    // which may be minutes away (or never, when throttled). The new job rewrites them.
+                    await DeleteSegmentsFrom(playlistPath, segmentExtension, segmentId == -1 ? 0 : segmentId).ConfigureAwait(false);
+
                     streamingRequest.StartTimeTicks = streamingRequest.CurrentRuntimeTicks;
 
                     state.WaitForPath = segmentPath;
-                    job = await _transcodeManager.StartFfMpeg(
-                        state,
-                        playlistPath,
-                        GetCommandLineArguments(playlistPath, state, false, segmentId),
-                        Request.HttpContext.User.GetUserId(),
-                        TranscodingJobType,
-                        cancellationTokenSource).ConfigureAwait(false);
+                    var commandLineArguments = GetCommandLineArguments(playlistPath, state, false, segmentId == -1 ? 0 : segmentId);
+                    for (var attempt = 1; ; attempt++)
+                    {
+                        try
+                        {
+                            job = await _transcodeManager.StartFfMpeg(
+                                state,
+                                playlistPath,
+                                commandLineArguments,
+                                Request.HttpContext.User.GetUserId(),
+                                TranscodingJobType,
+                                new CancellationTokenSource()).ConfigureAwait(false);
+                            break;
+                        }
+                        catch (FfmpegException ex) when (attempt < MaxSegmentFfmpegStartAttempts
+                            && !state.MediaSource.RequiresClosing
+                            && !HttpContext.RequestAborted.IsCancellationRequested)
+                        {
+                            // An FFmpeg that dies before writing its first segment would otherwise turn
+                            // into a 500 that hls.js never retries, so playback hangs forever. Seen with
+                            // hevc_qsv crashing ("Invalid FrameType:0", exit 139) right after a seek
+                            // restart; the same command line works when simply run again.
+                            _logger.LogWarning(
+                                "FFmpeg failed to start for segment {SegmentId} ({Message}); retrying, attempt {Attempt} of {MaxAttempts}",
+                                segmentId,
+                                ex.Message,
+                                attempt + 1,
+                                MaxSegmentFfmpegStartAttempts);
+
+                            // Drop the dead job so its kill timer can't later delete the retry's files.
+                            await _transcodeManager.KillTranscodingJobs(streamingRequest.DeviceId, streamingRequest.PlaySessionId, p => false)
+                                .ConfigureAwait(false);
+                            await DeleteSegmentsFrom(playlistPath, segmentExtension, segmentId == -1 ? 0 : segmentId).ConfigureAwait(false);
+                            await Task.Delay(500 * attempt, HttpContext.RequestAborted).ConfigureAwait(false);
+                        }
+                    }
                 }
                 catch
                 {
@@ -1537,9 +1599,9 @@ public class DynamicHlsController : BaseJellyfinApiController
                 }
             }
 
-            _logger.LogDebug("returning {0} [general case]", segmentPath);
+            _logger.LogInformation("returning {0} [general case]", segmentPath);
             job ??= _transcodeManager.OnTranscodeBeginRequest(playlistPath, TranscodingJobType);
-            return await GetSegmentResult(state, playlistPath, segmentPath, segmentExtension, segmentId, job, cancellationToken).ConfigureAwait(false);
+            return await GetSegmentResult(state, playlistPath, segmentPath, segmentExtension, segmentId, job, HttpContext.RequestAborted).ConfigureAwait(false);
         }
     }
 
@@ -1637,15 +1699,24 @@ public class DynamicHlsController : BaseJellyfinApiController
                 Path.GetFileNameWithoutExtension(outputPath));
         }
 
+        // fMP4 stores decode times unsigned (tfdt). AAC encoder priming makes the first audio timestamp
+        // negative when starting at 0, which Media3 rejects ("Top bit not zero") and Chrome stalls on
+        // due to timestamp disparity between audio (underflowed uint64) and video. Shift timestamps to
+        // be non-negative for all fMP4 segments; jobs started by a seek have no negative timestamps and
+        // are unaffected.
+        var avoidNegativeTs = string.Equals(segmentContainer, "mp4", StringComparison.OrdinalIgnoreCase)
+            ? "make_non_negative"
+            : "disabled";
+
         return string.Format(
             CultureInfo.InvariantCulture,
-            "{0} {1} -map_metadata -1 -map_chapters -1 -threads {2} {3} {4} {5} -copyts -avoid_negative_ts disabled -max_muxing_queue_size {6} -f hls -max_delay 5000000 -hls_time {7} -hls_segment_type {8} -start_number {9}{10} -hls_segment_filename \"{11}\" {12} -y \"{13}\"",
+            "{0} {1} -map_metadata -1 -map_chapters -1 -threads {2} {3} {4} {5} -copyts -avoid_negative_ts {14} -max_muxing_queue_size {6} -f hls -max_delay 5000000 -hls_time {7} -hls_segment_type {8} -start_number {9}{10} -hls_segment_filename \"{11}\" {12} -y \"{13}\"",
             inputModifier,
             _encodingHelper.GetInputArgument(state, _encodingOptions, segmentContainer),
             threads,
             mapArgs,
             GetVideoArguments(state, startNumber, isEventPlaylist, segmentContainer),
-            GetAudioArguments(state),
+            GetAudioArguments(state, segmentContainer),
             maxMuxingQueueSize,
             state.SegmentLength.ToString(CultureInfo.InvariantCulture),
             segmentFormat,
@@ -1653,15 +1724,17 @@ public class DynamicHlsController : BaseJellyfinApiController
             baseUrlParam,
             outputTsArg.EscapeProcessArgument(),
             hlsArguments,
-            outputPath.EscapeProcessArgument()).Trim();
+            outputPath.EscapeProcessArgument(),
+            avoidNegativeTs).Trim();
     }
 
     /// <summary>
     /// Gets the audio arguments for transcoding.
     /// </summary>
     /// <param name="state">The <see cref="StreamState"/>.</param>
+    /// <param name="segmentContainer">The normalized HLS segment container.</param>
     /// <returns>The command line arguments for audio transcoding.</returns>
-    private string GetAudioArguments(StreamState state)
+    private string GetAudioArguments(StreamState state, string segmentContainer)
     {
         if (state.AudioStream is null)
         {
@@ -1772,7 +1845,7 @@ public class DynamicHlsController : BaseJellyfinApiController
             args += " -ar 48000";
         }
 
-        args += _encodingHelper.GetAudioFilterParam(state, _encodingOptions);
+        args += _encodingHelper.GetAudioFilterParam(state, _encodingOptions, segmentContainer);
 
         return args;
     }
@@ -1930,13 +2003,77 @@ public class DynamicHlsController : BaseJellyfinApiController
         TranscodingJob? transcodingJob,
         CancellationToken cancellationToken)
     {
-        var segmentExists = System.IO.File.Exists(segmentPath);
-        if (segmentExists)
+        if (transcodingJob is not null)
         {
-            if (transcodingJob is not null && transcodingJob.HasExited)
+            // Release this request's hold on the job however the request ends: served, aborted
+            // while waiting, or not found. Releasing only after a segment is served leaks the job
+            // when every request for it times out (hls.js gives up after 10s to first byte); its
+            // kill timer never starts and ffmpeg runs to the end of the file, filling the transcode dir.
+            Response.OnCompleted(() =>
             {
-                // Transcoding job is over, so assume all existing files are ready
-                _logger.LogDebug("serving up {0} as transcode is over", segmentPath);
+                _transcodeManager.OnTranscodeEndRequest(transcodingJob);
+                return Task.CompletedTask;
+            });
+        }
+
+        bool isInitSegment = segmentPath.EndsWith("-1.mp4", StringComparison.OrdinalIgnoreCase) || segmentIndex == -1;
+        if (isInitSegment)
+        {
+            // The fMP4 init segment (-1.mp4) contains stream initialization headers (ftyp/moov).
+            // Any FFmpeg transcode job writing to this stream will produce -1.mp4, and its content is identical.
+            // Decouple init segment waiting from any specific transcoding job's lifecycle so that job restarts
+            // (e.g. from seek requests) do not abort the init segment delivery.
+            try
+            {
+                for (var i = 0; i < 150 && !cancellationToken.IsCancellationRequested; i++)
+                {
+                    if (System.IO.File.Exists(segmentPath))
+                    {
+                        try
+                        {
+                            var fileInfo = new System.IO.FileInfo(segmentPath);
+                            if (fileInfo.Length > 0)
+                            {
+                                _logger.LogInformation("Serving fMP4 init segment {SegmentPath} (attempt {Attempt}, size {Length} bytes)", segmentPath, i, fileInfo.Length);
+                                return GetSegmentResult(state, segmentPath, segmentIndex, transcodingJob);
+                            }
+                        }
+                        catch (IOException)
+                        {
+                            // File may be briefly locked while FFmpeg flushes moov header; retry
+                        }
+                    }
+
+                    await Task.Delay(100, cancellationToken).ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                _logger.LogInformation("Client aborted request while waiting for init segment {SegmentPath}", segmentPath);
+                return new EmptyResult();
+            }
+
+            if (System.IO.File.Exists(segmentPath))
+            {
+                var fileInfo = new System.IO.FileInfo(segmentPath);
+                if (fileInfo.Length > 0)
+                {
+                    _logger.LogInformation("Serving fMP4 init segment {SegmentPath} after wait loop (size {Length} bytes)", segmentPath, fileInfo.Length);
+                    return GetSegmentResult(state, segmentPath, segmentIndex, transcodingJob);
+                }
+            }
+
+            _logger.LogWarning("Timed out waiting for fMP4 init segment {SegmentPath}", segmentPath);
+            return NotFound();
+        }
+
+        bool isComplete = IsCompleteSegment(segmentPath, segmentExtension, out var fileLength);
+        if (isComplete)
+        {
+            if (transcodingJob is null || transcodingJob.HasExited)
+            {
+                // Transcoding job is over (or not running), so assume all existing files are ready
+                _logger.LogInformation("serving up {0} as transcode is over or job is null", segmentPath);
                 return GetSegmentResult(state, segmentPath, segmentIndex, transcodingJob);
             }
 
@@ -1945,8 +2082,44 @@ public class DynamicHlsController : BaseJellyfinApiController
             // If requested segment is less than transcoding position, we can't transcode backwards, so assume it's ready
             if (segmentIndex < currentTranscodingIndex)
             {
-                _logger.LogDebug("serving up {0} as transcode index {1} is past requested point {2}", segmentPath, currentTranscodingIndex, segmentIndex);
+                _logger.LogInformation("serving up {0} as transcode index {1} is past requested point {2}", segmentPath, currentTranscodingIndex, segmentIndex);
                 return GetSegmentResult(state, segmentPath, segmentIndex, transcodingJob);
+            }
+        }
+        else
+        {
+            // Segment exists on disk but is 0 bytes or incomplete.
+            // If the transcode job is already past this segment, or has exited, it will never complete.
+            if (transcodingJob is null || transcodingJob.HasExited)
+            {
+                if (IsDiskSpaceExhausted(segmentPath))
+                {
+                    _logger.LogError("Transcode directory has insufficient space for {SegmentPath}. Transcode job exited.", segmentPath);
+                    return StatusCode(StatusCodes.Status507InsufficientStorage);
+                }
+
+                if (System.IO.File.Exists(segmentPath))
+                {
+                    _logger.LogError("Transcoding job exited leaving incomplete segment {SegmentPath} ({Length} bytes)", segmentPath, fileLength);
+                    return StatusCode(StatusCodes.Status500InternalServerError);
+                }
+            }
+            else
+            {
+                var currentTranscodingIndex = GetCurrentTranscodingIndex(playlistPath, segmentExtension);
+                if (currentTranscodingIndex.HasValue && segmentIndex < currentTranscodingIndex.Value)
+                {
+                    if (IsDiskSpaceExhausted(segmentPath))
+                    {
+                        _logger.LogError("Transcode directory has insufficient space for {SegmentPath}. Failing transcoding job {JobId}.", segmentPath, transcodingJob.Id);
+                        await _transcodeManager.KillTranscodingJobs(state.Request.DeviceId, state.Request.PlaySessionId, _ => true).ConfigureAwait(false);
+                        return StatusCode(StatusCodes.Status507InsufficientStorage);
+                    }
+
+                    _logger.LogError("Transcoder passed index {SegmentIndex} but segment {SegmentPath} is incomplete ({Length} bytes). Failing job {JobId}.", segmentIndex, segmentPath, fileLength, transcodingJob.Id);
+                    await _transcodeManager.KillTranscodingJobs(state.Request.DeviceId, state.Request.PlaySessionId, _ => true).ConfigureAwait(false);
+                    return StatusCode(StatusCodes.Status500InternalServerError);
+                }
             }
         }
 
@@ -1955,49 +2128,80 @@ public class DynamicHlsController : BaseJellyfinApiController
         {
             while (!cancellationToken.IsCancellationRequested && !transcodingJob.HasExited)
             {
-                // To be considered ready, the segment file has to exist AND
-                // either the transcoding job should be done or next segment should also exist
-                if (segmentExists)
+                if (IsDiskSpaceExhausted(segmentPath))
                 {
+                    _logger.LogError("Transcode directory has insufficient disk space for {SegmentPath}. Failing job {JobId}.", segmentPath, transcodingJob.Id);
+                    await _transcodeManager.KillTranscodingJobs(state.Request.DeviceId, state.Request.PlaySessionId, _ => true).ConfigureAwait(false);
+                    return StatusCode(StatusCodes.Status507InsufficientStorage);
+                }
+
+                isComplete = IsCompleteSegment(segmentPath, segmentExtension, out fileLength);
+                var currentIndex = GetCurrentTranscodingIndex(playlistPath, segmentExtension);
+
+                if (isComplete)
+                {
+                    if (currentIndex.HasValue && segmentIndex < currentIndex.Value)
+                    {
+                        _logger.LogInformation("Serving up {SegmentPath} as transcode index {CurrentIndex} passed requested {SegmentIndex}", segmentPath, currentIndex.Value, segmentIndex);
+                        return GetSegmentResult(state, segmentPath, segmentIndex, transcodingJob);
+                    }
+
                     if (transcodingJob.HasExited || System.IO.File.Exists(nextSegmentPath))
                     {
-                        _logger.LogDebug("Serving up {SegmentPath} as it deemed ready", segmentPath);
+                        _logger.LogInformation("Serving up {SegmentPath} as it deemed ready", segmentPath);
                         return GetSegmentResult(state, segmentPath, segmentIndex, transcodingJob);
                     }
                 }
-                else
+                else if (currentIndex.HasValue && segmentIndex < currentIndex.Value)
                 {
-                    segmentExists = System.IO.File.Exists(segmentPath);
-                    if (segmentExists)
-                    {
-                        continue; // avoid unnecessary waiting if segment just became available
-                    }
+                    // Transcoder already passed this segment, but the file is not complete!
+                    _logger.LogError("Transcoder passed index {SegmentIndex} but segment {SegmentPath} is incomplete ({Length} bytes). Failing job {JobId}.", segmentIndex, segmentPath, fileLength, transcodingJob.Id);
+                    await _transcodeManager.KillTranscodingJobs(state.Request.DeviceId, state.Request.PlaySessionId, _ => true).ConfigureAwait(false);
+                    return StatusCode(StatusCodes.Status500InternalServerError);
                 }
 
                 await Task.Delay(100, cancellationToken).ConfigureAwait(false);
             }
 
-            if (!System.IO.File.Exists(segmentPath))
+            isComplete = IsCompleteSegment(segmentPath, segmentExtension, out fileLength);
+            if (!isComplete)
             {
+                if (IsDiskSpaceExhausted(segmentPath))
+                {
+                    _logger.LogError("Transcode directory has insufficient disk space for {SegmentPath} after transcode exited.", segmentPath);
+                    return StatusCode(StatusCodes.Status507InsufficientStorage);
+                }
+
+                if (System.IO.File.Exists(segmentPath))
+                {
+                    _logger.LogError("Transcoding stopped with incomplete segment {SegmentPath} ({Length} bytes)", segmentPath, fileLength);
+                    return StatusCode(StatusCodes.Status500InternalServerError);
+                }
+
                 _logger.LogWarning("cannot serve {0} as transcoding quit before we got there", segmentPath);
-            }
-            else
-            {
-                _logger.LogDebug("serving {0} as it's on disk and transcoding stopped", segmentPath);
+                return NotFound();
             }
 
+            _logger.LogInformation("serving {0} as it's on disk and transcoding stopped", segmentPath);
             cancellationToken.ThrowIfCancellationRequested();
+            return GetSegmentResult(state, segmentPath, segmentIndex, transcodingJob);
         }
         else
         {
             _logger.LogWarning("cannot serve {0} as it doesn't exist and no transcode is running", segmentPath);
+            return NotFound();
         }
-
-        return GetSegmentResult(state, segmentPath, segmentIndex, transcodingJob);
     }
 
     private ActionResult GetSegmentResult(StreamState state, string segmentPath, int segmentIndex, TranscodingJob? transcodingJob)
     {
+        var fileInfo = new FileInfo(segmentPath);
+        if (!fileInfo.Exists || fileInfo.Length == 0)
+        {
+            _logger.LogError("Refusing to serve 0-byte or missing segment {SegmentPath}", segmentPath);
+            return StatusCode(StatusCodes.Status500InternalServerError);
+        }
+
         var segmentEndingPositionTicks = state.Request.CurrentRuntimeTicks + state.Request.ActualSegmentLengthTicks;
 
         Response.OnCompleted(() =>
@@ -2007,13 +2211,122 @@ public class DynamicHlsController : BaseJellyfinApiController
             {
                 transcodingJob.DownloadPositionTicks = Math.Max(transcodingJob.DownloadPositionTicks ?? segmentEndingPositionTicks, segmentEndingPositionTicks);
                 transcodingJob.ReportSegmentDownloaded(segmentIndex, segmentEndingPositionTicks);
-                _transcodeManager.OnTranscodeEndRequest(transcodingJob);
             }
 
             return Task.CompletedTask;
         });
 
         return FileStreamResponseHelpers.GetStaticFileResult(segmentPath, MimeTypes.GetMimeType(segmentPath));
+    }
+
+    private static bool IsDiskSpaceExhausted(string path)
+    {
+        try
+        {
+            var directory = Path.GetDirectoryName(path);
+            if (string.IsNullOrEmpty(directory))
+            {
+                return false;
+            }
+
+            var drive = new DriveInfo(directory);
+            return drive.AvailableFreeSpace < 1024 * 1024;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool IsCompleteSegment(string segmentPath, string segmentExtension, out long fileLength)
+    {
+        try
+        {
+            var fileInfo = new FileInfo(segmentPath);
+            if (!fileInfo.Exists)
+            {
+                fileLength = 0;
+                return false;
+            }
+
+            fileLength = fileInfo.Length;
+            if (fileLength == 0)
+            {
+                return false;
+            }
+
+            if (string.Equals(segmentExtension, ".ts", StringComparison.OrdinalIgnoreCase))
+            {
+                return fileLength % 188 == 0;
+            }
+
+            if (string.Equals(segmentExtension, ".mp4", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(segmentExtension, ".m4s", StringComparison.OrdinalIgnoreCase))
+            {
+                if (fileLength < 32)
+                {
+                    return false;
+                }
+
+                using var stream = new FileStream(segmentPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                Span<byte> buffer = stackalloc byte[8];
+                long pos = 0;
+                while (pos < fileLength)
+                {
+                    int read = stream.Read(buffer);
+                    if (read < 8)
+                    {
+                        return false;
+                    }
+
+                    uint boxSize = (uint)((buffer[0] << 24) | (buffer[1] << 16) | (buffer[2] << 8) | buffer[3]);
+                    if (boxSize == 0)
+                    {
+                        break;
+                    }
+
+                    if (boxSize == 1)
+                    {
+                        if (stream.Read(buffer) < 8)
+                        {
+                            return false;
+                        }
+
+                        ulong largeSize = ((ulong)buffer[0] << 56) | ((ulong)buffer[1] << 48)
+                            | ((ulong)buffer[2] << 40) | ((ulong)buffer[3] << 32)
+                            | ((ulong)buffer[4] << 24) | ((ulong)buffer[5] << 16)
+                            | ((ulong)buffer[6] << 8) | buffer[7];
+
+                        if (pos + (long)largeSize > fileLength)
+                        {
+                            return false;
+                        }
+
+                        pos += (long)largeSize;
+                        stream.Seek(pos, SeekOrigin.Begin);
+                    }
+                    else
+                    {
+                        if (boxSize < 8 || pos + boxSize > fileLength)
+                        {
+                            return false;
+                        }
+
+                        pos += boxSize;
+                        stream.Seek(pos, SeekOrigin.Begin);
+                    }
+                }
+
+                return true;
+            }
+
+            return fileLength > 0;
+        }
+        catch (IOException)
+        {
+            fileLength = 0;
+            return false;
+        }
     }
 
     private int? GetCurrentTranscodingIndex(string playlist, string segmentExtension)
@@ -2067,6 +2380,35 @@ public class DynamicHlsController : BaseJellyfinApiController
         }
 
         await DeleteFile(file.FullName, retryCount).ConfigureAwait(false);
+    }
+
+    private async Task DeleteSegmentsFrom(string playlistPath, string segmentExtension, int fromIndex)
+    {
+        var folder = Path.GetDirectoryName(playlistPath) ?? throw new ArgumentException("Path can't be a root directory.", nameof(playlistPath));
+        var prefix = Path.GetFileNameWithoutExtension(playlistPath);
+        foreach (var file in Directory.EnumerateFiles(folder, prefix + "*" + segmentExtension))
+        {
+            var index = Path.GetFileNameWithoutExtension(file).AsSpan(prefix.Length);
+            if (int.TryParse(index, NumberStyles.Integer, CultureInfo.InvariantCulture, out var i) && i >= fromIndex)
+            {
+                await DeleteFile(file, 0).ConfigureAwait(false);
+            }
+        }
+    }
+
+    private async Task DeletePlaylistFiles(string playlistPath)
+    {
+        var folder = Path.GetDirectoryName(playlistPath);
+        if (string.IsNullOrEmpty(folder) || !Directory.Exists(folder))
+        {
+            return;
+        }
+
+        var prefix = Path.GetFileNameWithoutExtension(playlistPath);
+        foreach (var file in Directory.EnumerateFiles(folder, prefix + "*"))
+        {
+            await DeleteFile(file, 0).ConfigureAwait(false);
+        }
     }
 
     private async Task DeleteFile(string path, int retryCount)

@@ -72,6 +72,32 @@ namespace MediaBrowser.Controller.MediaEncoding
 
         public string MediaPath { get; set; }
 
+        /// <summary>
+        /// Gets or sets the EDL mute windows applied to the audio transcode (see <see cref="EdlMute"/>).
+        /// </summary>
+        public IReadOnlyList<EdlMuteWindow> EdlMuteWindows { get; set; }
+
+        /// <summary>
+        /// Gets or sets the lip-sync audio delay in milliseconds applied to the audio transcode (see <see cref="AvOffset"/>).
+        /// </summary>
+        public double AvOffsetMs { get; set; }
+
+        /// <summary>
+        /// Gets or sets the external audio path/URL (e.g. from <see cref="DdpAtmosSidecar"/>), kept off
+        /// <see cref="MediaStream.Path"/> so <see cref="EncodingHelper.FindIndex"/> never shifts internal subtitle indexes.
+        /// </summary>
+        public string ExternalAudioPath { get; set; }
+
+        /// <summary>
+        /// Gets or sets the explicit 0-based stream index inside an external audio input (e.g. a multi-track DD+ Atmos .mka).
+        /// </summary>
+        public int? ExternalAudioStreamIndex { get; set; }
+
+        /// <summary>
+        /// Gets or sets a value indicating whether EDL profanity muting is already handled by the external DD+ Atmos proxy.
+        /// </summary>
+        public bool ExternalAudioHandlesEdlMute { get; set; }
+
         public bool IsInputVideo { get; set; }
 
         public string OutputAudioCodec { get; set; }

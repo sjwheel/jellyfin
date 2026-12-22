@@ -180,6 +180,7 @@ namespace MediaBrowser.Controller.MediaEncoding
             None,
             RemoveDovi,
             RemoveHdr10Plus,
+            ConvertDoviToP81,
         }
 
         /// <summary>
@@ -356,8 +357,80 @@ namespace MediaBrowser.Controller.MediaEncoding
             return state.VideoStream.VideoRange == VideoRange.HDR;
         }
 
+        /// <summary>
+        /// Whether an HDR10-compatible source should be re-encoded to HEVC Main10 HDR10 instead of being tone mapped.
+        /// Applies when the client accepts HDR10 for HEVC and the Intel QSV encoder is used.
+        /// Dynamic metadata (Dolby Vision RPU/EL, HDR10+) is dropped; the static HDR10 base layer is kept.
+        /// </summary>
+        /// <param name="state">Encoding state.</param>
+        /// <param name="options">Encoding options.</param>
+        /// <returns><c>true</c> if the transcode keeps HDR10.</returns>
+        public bool IsHdr10PassthroughTranscode(EncodingJobInfo state, EncodingOptions options)
+        {
+            var videoStream = state?.VideoStream;
+            if (videoStream is null
+                || videoStream.VideoRange != VideoRange.HDR
+                || GetVideoColorBitDepth(state) != 10
+                || !OperatingSystem.IsLinux()
+                || options.HardwareAccelerationType != HardwareAccelerationType.qsv)
+            {
+                return false;
+            }
+
+            // Only sources whose base layer is plain HDR10 (PQ) can be passed through as HDR10.
+            if (videoStream.VideoRangeType is not (VideoRangeType.HDR10
+                or VideoRangeType.HDR10Plus
+                or VideoRangeType.DOVIWithHDR10
+                or VideoRangeType.DOVIWithHDR10Plus
+                or VideoRangeType.DOVIWithEL
+                or VideoRangeType.DOVIWithELHDR10Plus))
+            {
+                return false;
+            }
+
+            var outputCodec = state.ActualOutputVideoCodec ?? state.OutputVideoCodec;
+            if (!(string.Equals(outputCodec, "hevc", StringComparison.OrdinalIgnoreCase)
+                  || string.Equals(outputCodec, "h265", StringComparison.OrdinalIgnoreCase)))
+            {
+                return false;
+            }
+
+            if (!string.Equals(GetVideoEncoder(state, options), "hevc_qsv", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            var requestedRangeTypes = state.GetRequestedRangeTypes("hevc");
+            if (!requestedRangeTypes.Contains(VideoRangeType.HDR10.ToString(), StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            // The master playlist's HEVC SDR entrance asks for hevc-profile=main; keep it SDR so it stays
+            // distinguishable from the HDR10 variant (players otherwise switch between identical-looking levels).
+            var requestedProfiles = state.GetRequestedProfiles("hevc");
+            if (requestedProfiles.Length > 0
+                && !requestedProfiles.Contains("main10", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            // Subtitle burn-in overlays are only exercised on 8-bit surfaces; tone map in that case.
+            if (state.SubtitleStream is not null && ShouldEncodeSubtitle(state))
+            {
+                return false;
+            }
+
+            return true;
+        }
+
         private bool IsHwTonemapAvailable(EncodingJobInfo state, EncodingOptions options)
         {
+            if (IsHdr10PassthroughTranscode(state, options))
+            {
+                return false;
+            }
+
             if (state.VideoStream is null
                 || !options.EnableTonemapping
                 || GetVideoColorBitDepth(state) < 10)
@@ -406,6 +479,11 @@ namespace MediaBrowser.Controller.MediaEncoding
 
         private bool IsIntelVppTonemapAvailable(EncodingJobInfo state, EncodingOptions options)
         {
+            if (IsHdr10PassthroughTranscode(state, options))
+            {
+                return false;
+            }
+
             if (state.VideoStream is null
                 || !options.EnableVppTonemapping
                 || GetVideoColorBitDepth(state) < 10)
@@ -1327,7 +1405,10 @@ namespace MediaBrowser.Controller.MediaEncoding
                 arg.Append(" -i file:\"").Append(subtitlePath.EscapeProcessArgument()).Append('\"');
             }
 
-            if (state.AudioStream is not null && state.AudioStream.IsExternal)
+            var externalAudioPath = !string.IsNullOrEmpty(state.ExternalAudioPath)
+                ? state.ExternalAudioPath
+                : (state.AudioStream is not null && state.AudioStream.IsExternal ? state.AudioStream.Path : null);
+            if (!string.IsNullOrEmpty(externalAudioPath))
             {
                 // Also seek the external audio stream.
                 var seekAudioParam = GetFastSeekCommandLineParameter(state, options, segmentContainer);
@@ -1336,7 +1417,12 @@ namespace MediaBrowser.Controller.MediaEncoding
                     arg.Append(' ').Append(seekAudioParam);
                 }
 
-                arg.Append(" -i \"").Append(state.AudioStream.Path.EscapeProcessArgument()).Append('"');
+                if (state.AvOffsetMs != 0 && IsCopyCodec(state.OutputAudioCodec))
+                {
+                    arg.Append(" -itsoffset ").Append((state.AvOffsetMs / 1000.0).ToString("0.###", CultureInfo.InvariantCulture));
+                }
+
+                arg.Append(" -i \"").Append(externalAudioPath.EscapeProcessArgument()).Append('"');
             }
 
             // Disable auto inserted SW scaler for HW decoders in case of changed resolution.
@@ -1421,7 +1507,7 @@ namespace MediaBrowser.Controller.MediaEncoding
         /// Please note this check assumes the range check has already been done
         /// and trivial fallbacks like HDR10+ to HDR10, DOVIWithHDR10 to HDR10 is already checked.
         /// </summary>
-        private static DynamicHdrMetadataRemovalPlan ShouldRemoveDynamicHdrMetadata(EncodingJobInfo state)
+        private DynamicHdrMetadataRemovalPlan ShouldRemoveDynamicHdrMetadata(EncodingJobInfo state)
         {
             var videoStream = state.VideoStream;
             if (videoStream.VideoRange is not VideoRange.HDR
@@ -1433,6 +1519,7 @@ namespace MediaBrowser.Controller.MediaEncoding
             var requestedRangeTypes = state.GetRequestedRangeTypes(state.VideoStream.Codec);
             if (requestedRangeTypes.Length == 0)
             {
+                // No capability info (static/progressive requests, e.g. Kodi direct stream): never touch the bitstream.
                 return DynamicHdrMetadataRemovalPlan.None;
             }
 
@@ -1442,8 +1529,8 @@ namespace MediaBrowser.Controller.MediaEncoding
             var requestHasDOVIwithELHDR10plus = requestedRangeTypes.Contains(VideoRangeType.DOVIWithELHDR10Plus.ToString(), StringComparison.OrdinalIgnoreCase);
 
             var shouldRemoveHdr10Plus = false;
-            // Case 1: Client supports HDR10, does not support DOVI with EL but EL presets
-            var shouldRemoveDovi = (!requestHasDOVIwithEL && requestHasHDR10) && videoStream.VideoRangeType == VideoRangeType.DOVIWithEL;
+            // Case 1: Client does not support DOVI with EL, but EL is present in the stream
+            var shouldRemoveDovi = !requestHasDOVIwithEL && videoStream.VideoRangeType == VideoRangeType.DOVIWithEL;
 
             // Case 2: Client supports DOVI, does not support broken DOVI config
             // Client does not report DOVI support should be allowed to copy bad data for remuxing as HDR10 players would not crash
@@ -1460,6 +1547,13 @@ namespace MediaBrowser.Controller.MediaEncoding
 
             if (shouldRemoveDovi)
             {
+                // A true Dolby Vision player that can't decode the enhancement layer can still play
+                // profile 7 as profile 8.1: drop the EL and rewrite the RPU instead of stripping DV.
+                if (requestHasDOVI && CanConvertDoviToP81(videoStream))
+                {
+                    return DynamicHdrMetadataRemovalPlan.ConvertDoviToP81;
+                }
+
                 return DynamicHdrMetadataRemovalPlan.RemoveDovi;
             }
 
@@ -1475,11 +1569,40 @@ namespace MediaBrowser.Controller.MediaEncoding
                 DynamicHdrMetadataRemovalPlan.RemoveDovi => _mediaEncoder.SupportsBitStreamFilterWithOption(BitStreamFilterOptionType.DoviRpuStrip)
                                                             || (IsH265(videoStream) && _mediaEncoder.SupportsBitStreamFilterWithOption(BitStreamFilterOptionType.HevcMetadataRemoveDovi))
                                                             || (IsAv1(videoStream) && _mediaEncoder.SupportsBitStreamFilterWithOption(BitStreamFilterOptionType.Av1MetadataRemoveDovi)),
+                DynamicHdrMetadataRemovalPlan.ConvertDoviToP81 => CanConvertDoviToP81(videoStream),
                 DynamicHdrMetadataRemovalPlan.RemoveHdr10Plus => (IsH265(videoStream) && _mediaEncoder.SupportsBitStreamFilterWithOption(BitStreamFilterOptionType.HevcMetadataRemoveHdr10Plus))
                                                                  || (IsAv1(videoStream) && _mediaEncoder.SupportsBitStreamFilterWithOption(BitStreamFilterOptionType.Av1MetadataRemoveHdr10Plus)),
                 _ => true,
             };
         }
+
+        /// <summary>
+        /// Profile 7 with an HDR10-compatible base layer (Blu-ray 7.6) can be converted to 8.1 in copy mode.
+        /// </summary>
+        private bool CanConvertDoviToP81(MediaStream videoStream)
+        {
+            return _config.GetFFmpegDoviP81ConversionEnabled()
+                && IsH265(videoStream)
+                && videoStream.VideoRangeType == VideoRangeType.DOVIWithEL
+                && videoStream.DvProfile == 7
+                && videoStream.DvBlSignalCompatibilityId == 6
+                && _mediaEncoder.SupportsBitStreamFilterWithOption(BitStreamFilterOptionType.DoviRpuConvertP81);
+        }
+
+        /// <summary>
+        /// Whether a profile 7 stream is delivered to this client as profile 8.1.
+        /// </summary>
+        /// <param name="state">The encoding job info.</param>
+        /// <returns><c>true</c> if the output is converted to Dolby Vision profile 8.1.</returns>
+        public bool IsDoviConvertedToP81(EncodingJobInfo state)
+        {
+            return state?.VideoStream is not null && ShouldRemoveDynamicHdrMetadata(state) == DynamicHdrMetadataRemovalPlan.ConvertDoviToP81;
+        }
+
+        /// <summary>
+        /// Gets a value indicating whether HLS segments are forced to fMP4 when converting Dolby Vision to 8.1.
+        /// </summary>
+        public bool ForceFmp4ForDoviP81 => _config.GetFFmpegDoviP81SegmentContainer() is not null;
 
         public bool IsDoviRemoved(EncodingJobInfo state)
         {
@@ -1533,11 +1656,14 @@ namespace MediaBrowser.Controller.MediaEncoding
                         break;
                     case DynamicHdrMetadataRemovalPlan.RemoveDovi:
                         filter += _mediaEncoder.SupportsBitStreamFilterWithOption(BitStreamFilterOptionType.HevcMetadataRemoveDovi)
-                            ? ",hevc_metadata=remove_dovi=1"
-                            : ",dovi_rpu=strip=1";
+                            ? ",hevc_metadata=remove_dovi=1,filter_units=remove_types=63"
+                            : ",dovi_rpu=strip=1,filter_units=remove_types=63";
                         break;
                     case DynamicHdrMetadataRemovalPlan.RemoveHdr10Plus:
                         filter += ",hevc_metadata=remove_hdr10plus=1";
+                        break;
+                    case DynamicHdrMetadataRemovalPlan.ConvertDoviToP81:
+                        filter += ",dovi_rpu=convert=p81:compression=none";
                         break;
                 }
 
@@ -2238,6 +2364,13 @@ namespace MediaBrowser.Controller.MediaEncoding
                 profile = "main";
             }
 
+            // Except when keeping HDR10: that needs HEVC Main10.
+            if (string.Equals(targetVideoCodec, "hevc", StringComparison.OrdinalIgnoreCase)
+                && IsHdr10PassthroughTranscode(state, encodingOptions))
+            {
+                profile = "main10";
+            }
+
             // Extended Profile is not supported by any known h264 encoders, force Main Profile.
             if (profile.Contains("extended", StringComparison.OrdinalIgnoreCase))
             {
@@ -2551,6 +2684,15 @@ namespace MediaBrowser.Controller.MediaEncoding
                 var rotation = state.VideoStream?.Rotation ?? 0;
                 if (rotation != 0
                     && !requestedRotations.Contains(rotation.ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal))
+                {
+                    return false;
+                }
+            }
+
+            if (videoStream.VideoRangeType is VideoRangeType.DOVIWithEL or VideoRangeType.DOVIWithELHDR10Plus)
+            {
+                var dynamicHdrMetadataRemovalPlan = ShouldRemoveDynamicHdrMetadata(state);
+                if (!CanEncoderRemoveDynamicHdrMetadata(dynamicHdrMetadataRemovalPlan, videoStream))
                 {
                     return false;
                 }
@@ -2958,11 +3100,36 @@ namespace MediaBrowser.Controller.MediaEncoding
             return null;
         }
 
-        public string GetAudioFilterParam(EncodingJobInfo state, EncodingOptions encodingOptions)
+        /// <summary>
+        /// Gets a value indicating whether an fMP4 HLS audio transcode needs leading-silence padding from PTS 0.
+        /// FFmpeg's MP4 muxer cannot write the dec3/dac3 atom in moov until at least one E-AC-3/AC-3 packet
+        /// has been parsed; if a track starts after the first HLS segment boundary (e.g. a delayed dub track),
+        /// hlsenc ignores the flush error and writes a truncated, unplayable init segment (-1.mp4).
+        /// </summary>
+        /// <param name="state">The encoding job info.</param>
+        /// <param name="segmentContainer">The normalized HLS segment container.</param>
+        /// <returns><c>true</c> if leading silence should be padded from PTS 0.</returns>
+        public static bool ShouldPadLeadingAudioSilence(EncodingJobInfo state, string segmentContainer)
+            => state is not null
+                && state.TranscodingType != TranscodingJobType.Progressive
+                && string.Equals(segmentContainer, "mp4", StringComparison.OrdinalIgnoreCase)
+                && (state.StartTimeTicks ?? 0) == 0
+                && !IsCopyCodec(state.OutputAudioCodec)
+                && (string.Equals(state.ActualOutputAudioCodec, "eac3", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(state.ActualOutputAudioCodec, "ac3", StringComparison.OrdinalIgnoreCase));
+
+        public string GetAudioFilterParam(EncodingJobInfo state, EncodingOptions encodingOptions, string segmentContainer = null)
         {
             var channels = state.OutputAudioChannels;
 
             var filters = new List<string>();
+
+            if (ShouldPadLeadingAudioSilence(state, segmentContainer))
+            {
+                // Pad silence from PTS 0 when the first audio frame is delayed (>100ms),
+                // leaving normal start-at-0 tracks bit-identical (min_comp=0.1, no soft resampling).
+                filters.Add("aresample=first_pts=0:min_comp=0.1");
+            }
 
             if (channels is 2 && state.AudioStream?.Channels is > 2)
             {
@@ -2979,6 +3146,19 @@ namespace MediaBrowser.Controller.MediaEncoding
             }
 
             var isCopyingTimestamps = state.CopyTimestamps || state.TranscodingType != TranscodingJobType.Progressive;
+            if (state.EdlMuteWindows is { Count: > 0 } muteWindows)
+            {
+                // With copied timestamps t is the source time; otherwise the output restarts at the seek point.
+                var offset = isCopyingTimestamps ? 0 : TimeSpan.FromTicks(state.StartTimeTicks ?? 0).TotalSeconds;
+                filters.Add(EdlMute.BuildFilter(muteWindows, offset));
+            }
+
+            if (state.AvOffsetMs != 0)
+            {
+                // After the mute (whose windows are in source time): move the audio timestamps by the lip-sync delay.
+                filters.Add(AvOffset.BuildFilter(state.AvOffsetMs));
+            }
+
             if (state.SubtitleStream is not null && state.SubtitleStream.IsTextSubtitleStream && ShouldEncodeSubtitle(state) && !isCopyingTimestamps)
             {
                 var seconds = TimeSpan.FromTicks(state.StartTimeTicks ?? 0).TotalSeconds;
@@ -3167,9 +3347,9 @@ namespace MediaBrowser.Controller.MediaEncoding
 
             if (state.AudioStream is not null)
             {
-                int audioStreamIndex = FindIndex(state.MediaSource.MediaStreams, state.AudioStream);
-                if (state.AudioStream.IsExternal)
+                if (!string.IsNullOrEmpty(state.ExternalAudioPath) || state.AudioStream.IsExternal)
                 {
+                    int audioStreamIndex = state.ExternalAudioStreamIndex ?? FindIndex(state.MediaSource.MediaStreams, state.AudioStream);
                     bool hasExternalSubAsInput = NeedsExternalSubtitleMuxing(state);
                     int externalAudioMapIndex = hasExternalSubAsInput ? 2 : 1;
 
@@ -3181,6 +3361,7 @@ namespace MediaBrowser.Controller.MediaEncoding
                 }
                 else
                 {
+                    int audioStreamIndex = FindIndex(state.MediaSource.MediaStreams, state.AudioStream);
                     args += string.Format(
                         CultureInfo.InvariantCulture,
                         " -map 0:{0}",
@@ -4829,6 +5010,7 @@ namespace MediaBrowser.Controller.MediaEncoding
             var doVaVppTonemap = IsIntelVppTonemapAvailable(state, options);
             var doOclTonemap = !doVaVppTonemap && IsHwTonemapAvailable(state, options);
             var doTonemap = doVaVppTonemap || doOclTonemap;
+            var doHdr10Passthrough = IsHdr10PassthroughTranscode(state, options);
             var doDeintH2645 = IsDeinterlaceAvailable(state);
 
             var hasSubs = state.SubtitleStream is not null && ShouldEncodeSubtitle(state);
@@ -4850,7 +5032,7 @@ namespace MediaBrowser.Controller.MediaEncoding
             /* Make main filters for video stream */
             var mainFilters = new List<string>();
 
-            mainFilters.Add(GetOverwriteColorPropertiesParam(state, doTonemap));
+            mainFilters.Add(GetOverwriteColorPropertiesParam(state, doTonemap || doHdr10Passthrough));
 
             if (isSwDecoder)
             {
@@ -4862,7 +5044,7 @@ namespace MediaBrowser.Controller.MediaEncoding
                     mainFilters.Add(swDeintFilter);
                 }
 
-                var outFormat = doOclTonemap ? "yuv420p10le" : (hasGraphicalSubs ? "yuv420p" : "nv12");
+                var outFormat = (doOclTonemap || doHdr10Passthrough) ? (doHdr10Passthrough ? "p010le" : "yuv420p10le") : (hasGraphicalSubs ? "yuv420p" : "nv12");
                 var swScaleFilter = GetSwScaleFilter(state, options, vidEncoder, swpInW, swpInH, threeDFormat, reqW, reqH, reqMaxW, reqMaxH);
                 if (isMjpegEncoder && !doOclTonemap)
                 {
@@ -4905,7 +5087,7 @@ namespace MediaBrowser.Controller.MediaEncoding
                     mainFilters.Add($"transpose_vaapi=dir={transposeDir}");
                 }
 
-                var outFormat = doTonemap ? (((isQsvDecoder && doVppTranspose) || isRext) ? "p010" : string.Empty) : "nv12";
+                var outFormat = doTonemap ? (((isQsvDecoder && doVppTranspose) || isRext) ? "p010" : string.Empty) : (doHdr10Passthrough ? "p010" : "nv12");
                 var swapOutputWandH = isQsvDecoder && doVppTranspose && swapWAndH;
                 var hwScalePrefix = isQsvDecoder ? "vpp" : "scale";
                 var hwScaleFilter = GetHwScaleFilter(hwScalePrefix, hwFilterSuffix, outFormat, swapOutputWandH, swpInW, swpInH, reqW, reqH, reqMaxW, reqMaxH);
@@ -7779,7 +7961,8 @@ namespace MediaBrowser.Controller.MediaEncoding
             if (IsCopyCodec(videoCodec))
             {
                 if (state.VideoStream is not null
-                    && string.Equals(state.OutputContainer, "ts", StringComparison.OrdinalIgnoreCase)
+                    && (string.Equals(state.OutputContainer, "ts", StringComparison.OrdinalIgnoreCase)
+                        || ShouldRemoveDynamicHdrMetadata(state) != DynamicHdrMetadataRemovalPlan.None)
                     && !string.Equals(state.VideoStream.NalLengthSize, "0", StringComparison.OrdinalIgnoreCase))
                 {
                     string bitStreamArgs = GetBitStreamArgs(state, MediaStreamType.Video);

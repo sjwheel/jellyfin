@@ -8,11 +8,13 @@ using Jellyfin.Api.Attributes;
 using Jellyfin.Api.Extensions;
 using Jellyfin.Api.Helpers;
 using Jellyfin.Api.Models.MediaInfoDtos;
+using Jellyfin.Data.Enums;
 using Jellyfin.Extensions;
 using MediaBrowser.Common.Extensions;
 using MediaBrowser.Controller.Devices;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
+using MediaBrowser.Controller.MediaEncoding;
 using MediaBrowser.Model.MediaInfo;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
@@ -190,8 +192,49 @@ public class MediaInfoController : BaseJellyfinApiController
         if (profile is not null)
         {
             // set device specific data
+            var edlMuteClient = EdlMute.AppliesToClient(User.GetClient(), User.GetDevice());
+            var singleAudioClient = item.MediaType == MediaType.Video
+                && SingleAudioTrack.AppliesToClient(User.GetClient(), User.GetDevice());
             foreach (var mediaSource in info.MediaSources)
             {
+                // EDL muting needs the server to transcode the audio (the video is still copied),
+                // unless the chosen track is a pre-transcoded DD+ Atmos sidecar whose proxy handles muting.
+                var edlMute = edlMuteClient && EdlMute.GetMuteWindows(mediaSource.Path).Count > 0;
+
+                // Lip-sync pre-correction also needs a server-side audio transcode unless handled via -itsoffset on an external sidecar.
+                var avOffset = item.MediaType == MediaType.Video
+                    && AvOffset.GetDelayMs(User.GetClient(), User.GetDevice(), mediaSource.VideoStream) != 0;
+
+                // Single audio track mode: list only the offered tracks (per language: best + distinct lossless mixes) and
+                // always serve the chosen one as E-AC-3 from the server.
+                var sourceAudioStreamIndex = audioStreamIndex;
+                var singleAudio = false;
+                var chosenHasDdpAtmosSidecar = false;
+                var requestedVariant = singleAudioClient && audioStreamIndex.HasValue
+                    ? DdpAtmosSidecar.TryGetByStreamIndex(mediaSource.Path, audioStreamIndex.Value)
+                    : null;
+                var resolveAudioIndex = requestedVariant?.SrcStreamIndex ?? audioStreamIndex;
+                if (singleAudioClient && SingleAudioTrack.ApplyOptionsTo(mediaSource, user?.AudioLanguagePreference, resolveAudioIndex) is { } bestAudio)
+                {
+                    if (requestedVariant is not null && requestedVariant.SrcStreamIndex == bestAudio.Index)
+                    {
+                        sourceAudioStreamIndex = requestedVariant.StreamIndex ?? bestAudio.Index;
+                        mediaSource.DefaultAudioStreamIndex = sourceAudioStreamIndex;
+                    }
+                    else
+                    {
+                        sourceAudioStreamIndex = bestAudio.Index;
+                    }
+
+                    singleAudio = true;
+                    (mediaSource.MediaStreams, chosenHasDdpAtmosSidecar) = SingleAudioTrack.SubstituteDdpAtmosForDto(
+                        mediaSource.MediaStreams,
+                        mediaSource.Path,
+                        sourceAudioStreamIndex);
+                }
+
+                var disableAudioCopy = (edlMute || avOffset) && !chosenHasDdpAtmosSidecar;
+
                 _mediaInfoHelper.SetDeviceSpecificData(
                     item,
                     mediaSource,
@@ -200,16 +243,16 @@ public class MediaInfoController : BaseJellyfinApiController
                     maxStreamingBitrate ?? profile.MaxStreamingBitrate,
                     startTimeTicks ?? 0,
                     mediaSourceId ?? string.Empty,
-                    audioStreamIndex,
+                    sourceAudioStreamIndex,
                     subtitleStreamIndex,
                     maxAudioChannels,
                     info.PlaySessionId!,
                     userId ?? Guid.Empty,
-                    enableDirectPlay.Value,
-                    enableDirectStream.Value,
+                    enableDirectPlay.Value && !edlMute && !avOffset && !singleAudio,
+                    enableDirectStream.Value && !edlMute && !avOffset && !singleAudio,
                     enableTranscoding.Value,
                     allowVideoStreamCopy.Value,
-                    allowAudioStreamCopy.Value,
+                    allowAudioStreamCopy.Value && !disableAudioCopy,
                     playbackInfoDto?.AlwaysBurnInSubtitleWhenTranscoding ?? false,
                     Request.HttpContext.GetNormalizedRemoteIP());
             }

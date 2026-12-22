@@ -15,6 +15,7 @@ using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.Audio;
 using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Library;
+using MediaBrowser.Controller.MediaEncoding;
 using MediaBrowser.Controller.Providers;
 using MediaBrowser.Model.Dto;
 using MediaBrowser.Model.Entities;
@@ -104,7 +105,36 @@ public class UserLibraryController : BaseJellyfinApiController
 
         var dtoOptions = new DtoOptions();
 
-        return _dtoService.GetBaseItemDto(item, dtoOptions, user);
+        var dto = _dtoService.GetBaseItemDto(item, dtoOptions, user);
+        if (item.MediaType == MediaType.Video
+            && SingleAudioTrack.AppliesToClient(User.GetClient(), User.GetDevice()))
+        {
+            // Single audio track mode: the item details list the same tracks PlaybackInfo offers.
+            var preferredLanguage = user?.AudioLanguagePreference;
+            if (dto.MediaSources is { } mediaSources)
+            {
+                foreach (var mediaSource in mediaSources)
+                {
+                    if (SingleAudioTrack.ApplyOptionsTo(mediaSource, preferredLanguage, null) is not null)
+                    {
+                        (mediaSource.MediaStreams, _) = SingleAudioTrack.SubstituteDdpAtmosForDto(mediaSource.MediaStreams, mediaSource.Path);
+                    }
+                }
+            }
+
+            if (dto.MediaStreams is { } streams)
+            {
+                var path = dto.MediaSources?.FirstOrDefault()?.Path ?? item.Path;
+                var offered = SingleAudioTrack.Resolve(streams, path, preferredLanguage, null).Options.Select(s => s.Index).ToHashSet();
+                if (offered.Count > 0)
+                {
+                    var filtered = streams.Where(s => s.Type != MediaStreamType.Audio || offered.Contains(s.Index));
+                    dto.MediaStreams = SingleAudioTrack.SubstituteDdpAtmosForDto(filtered, path).Streams.ToArray();
+                }
+            }
+        }
+
+        return dto;
     }
 
     /// <summary>
