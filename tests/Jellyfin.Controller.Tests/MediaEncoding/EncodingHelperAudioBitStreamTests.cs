@@ -3,6 +3,7 @@ using System.Globalization;
 using MediaBrowser.Common.Configuration;
 using MediaBrowser.Controller.IO;
 using MediaBrowser.Controller.MediaEncoding;
+using MediaBrowser.Model.Configuration;
 using MediaBrowser.Model.Dlna;
 using MediaBrowser.Model.Entities;
 using Microsoft.Extensions.Configuration;
@@ -94,6 +95,19 @@ namespace Jellyfin.Controller.Tests.MediaEncoding
             var state = CreateState(jobType, outputVideoCodec, outputAudioCodec, audioStreamCodec, inputContainer, startTicks);
             var result = CreateHelper(ffmpegVersion).GetAudioBitStreamArguments(state, segmentContainer, mediaSourceContainer);
             Assert.Equal(expected, result);
+        }
+
+        [Theory]
+        [InlineData(5_940_000_000L, "594.000", "00:09:54.000")] // before the clamp
+        [InlineData(5_995_000_000L, "595.000", "00:09:55.000")] // last segment, clamped to runtime - 5 s
+        [InlineData(6_100_000_000L, "595.000", "00:09:55.000")] // past EOF
+        public void AudioBitStreamArguments_NearEof_TrimMatchesSeek(long startTicks, string expectedTrim, string expectedSeek)
+        {
+            var state = CreateState(TranscodingJobType.Hls, "libx264", "copy", "ac3", "mkv", startTicks);
+            var helper = CreateHelper(DefaultFfmpegVersion);
+
+            Assert.Equal($" -bsf:a noise=drop='lt(pts*tb\\,{expectedTrim})'", helper.GetAudioBitStreamArguments(state, "mp4", "mkv"));
+            Assert.Equal($"-ss {expectedSeek}", helper.GetFastSeekCommandLineParameter(state, new EncodingOptions(), "mp4"));
         }
     }
 }

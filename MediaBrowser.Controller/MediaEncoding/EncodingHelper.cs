@@ -1735,7 +1735,10 @@ namespace MediaBrowser.Controller.MediaEncoding
                 return null;
             }
 
-            var startTicks = state.BaseRequest.StartTimeTicks ?? 0;
+            // Use the same clamped position as -ss. Near EOF the seek is moved back, and dropping up to the
+            // requested position could drop every audio packet. The mp4 muxer can't write a moov for
+            // AC-3/E-AC-3 without a packet, so the segments would then contain no video either.
+            var startTicks = ClampSeekTicks(state, state.BaseRequest.StartTimeTicks ?? 0);
             if (startTicks <= 0)
             {
                 return null;
@@ -3265,6 +3268,16 @@ namespace MediaBrowser.Controller.MediaEncoding
             videoRequest.Height = null;
         }
 
+        // Seeking beyond EOF makes no sense in transcoding. Clamp the seek position to
+        // [0, RuntimeTicks - 5.0s], so that the muxer gets packets and avoid error codes.
+        private static long ClampSeekTicks(EncodingJobInfo state, long seekTicks)
+        {
+            var maxTime = state.RunTimeTicks ?? 0;
+            return maxTime > 0
+                ? Math.Clamp(seekTicks, 0, Math.Max(maxTime - 50000000L, 0))
+                : seekTicks;
+        }
+
         /// <summary>
         /// Gets the fast seek command line parameter.
         /// </summary>
@@ -3276,7 +3289,6 @@ namespace MediaBrowser.Controller.MediaEncoding
         public string GetFastSeekCommandLineParameter(EncodingJobInfo state, EncodingOptions options, string segmentContainer)
         {
             var time = state.BaseRequest.StartTimeTicks ?? 0;
-            var maxTime = state.RunTimeTicks ?? 0;
             var seekParam = string.Empty;
 
             if (time > 0)
@@ -3288,12 +3300,7 @@ namespace MediaBrowser.Controller.MediaEncoding
                 var isHlsRemuxing = state.IsVideoRequest && state.TranscodingType is TranscodingJobType.Hls && IsCopyCodec(state.OutputVideoCodec);
                 var seekTick = isHlsRemuxing ? time + 5000000L : time;
 
-                // Seeking beyond EOF makes no sense in transcoding. Clamp the seekTick value to
-                // [0, RuntimeTicks - 5.0s], so that the muxer gets packets and avoid error codes.
-                if (maxTime > 0)
-                {
-                    seekTick = Math.Clamp(seekTick, 0, Math.Max(maxTime - 50000000L, 0));
-                }
+                seekTick = ClampSeekTicks(state, seekTick);
 
                 seekParam += string.Format(CultureInfo.InvariantCulture, "-ss {0}", _mediaEncoder.GetTimeParameter(seekTick));
             }
